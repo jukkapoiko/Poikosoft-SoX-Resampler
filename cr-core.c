@@ -31,6 +31,7 @@
   #include "cr.h"
   #include "rate-callbacks.h"
   #include "pffft-runtime.h"
+  #include "pffft-backend-util.h"
 #if CORE_TYPE & CORE_DBL
     typedef double sample_t;
     #define RDFT_CB _soxr_rdft64_cb /* Ooura fallback */
@@ -179,7 +180,7 @@ static half_fir_info_t const half_firs[] = {
 
 #define COEFS (sample_t * __restrict)p->shared->poly_fir_coefs
 #define VAR_LENGTH p->n
-#define VAR_CONVOLVE(n) while (j < (n)) _
+#define VAR_CONVOLVE(n) while (j + 4 <= (n)) _4 while (j < (n)) _
 #define VAR_POLY_PHASE_BITS p->phase_bits
 
 
@@ -214,14 +215,14 @@ static half_fir_info_t const half_firs[] = {
 
 #if !(CORE_TYPE & CORE_SIMD_POLY)
 
-#define poly_fir_convolve_U100 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+#define poly_fir_convolve_U100 _4 _4 _4 _4 _4 _4 _4 _4 _4 _4 _ _
 #define FUNCTION U100_0
 #define FIR_LENGTH U100_l
 #define CONVOLVE(n) poly_fir_convolve_U100
 #include "poly-fir0.h"
 
 #define u100_l 11
-#define poly_fir_convolve_u100 _ _ _ _ _ _ _ _ _ _ _
+#define poly_fir_convolve_u100 _4 _4 _ _ _
 #define FUNCTION u100_0
 #define FIR_LENGTH u100_l
 #define CONVOLVE(n) poly_fir_convolve_u100
@@ -247,49 +248,6 @@ static half_fir_info_t const half_firs[] = {
 #define u100_2_b 6
 
 
-
-/* Integrate the old cr32s/cr64s SIMD-FIR accumulation directly in cr32/cr64.
- * Coefficient storage/layout stays exactly as in Reference v2. One stage
- * callback substitution at initialization; no separate cr32s/cr64s core.
- * This path optimizes non-interpolated polyphase FIR only. */
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-#include <immintrin.h>
-#if !(CORE_TYPE & CORE_DBL)
-static void vpoly0_simd(stage_t * p, fifo_t * output_fifo)
-{
-  int num_in = min(stage_occupancy(p), p->input_size);
-  if(num_in) {
-    sample_t const * input = stage_read_p(p);
-    int at = p->at.integer, step = p->step.integer;
-    int div = at / p->L, rem = at % p->L;
-    int const sd = step / p->L, sr = step % p->L;
-    int i, nout = (num_in * p->L - at + step - 1) / step;
-    int const taps = p->n, veclen = taps &~3;
-    sample_t * output = fifo_reserve(output_fifo, nout);
-    if(!output) { soxr_stage_oom(p); return; }
-    sample_t const * coefs = (sample_t const *) p->shared->poly_fir_coefs;
-    for(i = 0; at < num_in * p->L; ++i, at += step) {
-      int j; __m128 vs = _mm_setzero_ps(); float sum;
-      sample_t const * x = input + div, *h = coefs + taps * rem;
-      for(j = 0; j < veclen; j += 4)
-        vs = _mm_add_ps(vs, _mm_mul_ps(_mm_loadu_ps(h + j), _mm_loadu_ps(x + j)));
-      { __m128 sh = _mm_movehl_ps(vs, vs);
-        vs = _mm_add_ps(vs, sh); sh = _mm_shuffle_ps(vs, vs, 1);
-        vs = _mm_add_ss(vs, sh); sum = _mm_cvtss_f32(vs); }
-      for(; j < taps; ++j) sum += h[j] * x[j];
-      output[i] = sum;
-      div += sd; rem += sr; if(rem >= p->L) { rem -= p->L; ++div; }
-    }
-    assert(i == nout); fifo_read(&p->fifo, div, NULL); p->at.integer = rem;
-  }
-}
-#endif
-/* Only Float32 uses an inline SIMD vpoly0 implementation. Fast64 always
- * dispatches to the external AVX vpoly0 kernel when AVX/AVX2 is selected. */
-#if !(CORE_TYPE & CORE_DBL)
-#define SOXR_HAVE_INLINE_SIMD_POLY0 1
-#endif
-#endif
 
 static poly_fir_t const poly_firs[] = {
   { -1, {{ 0, vpoly0 }, { 7.2f, vpoly1 }, { 5.0f, vpoly2 } } },
@@ -341,77 +299,109 @@ static cr_core_t const cr_core = {
 
 #include "soxr.h"
 
+/* ---------------------------------------------------------------------- *
+ * Runtime selection of the SIMD polyphase FIR kernels (fir-*.c).
+ *
+ * The kernel instruction set follows the FFT backend chosen for this engine
+ * (USE_SIMD / CPUID), so one selector governs the whole Fast pipeline.  SSE and
+ * AVX kernels use separate multiply and add; only the AVX2 kernels use FMA3.
+ * The FIR length is padded to a multiple of the vector width before the
+ * coefficients are designed (CORE_PAD4 / CORE_PAD8), so the kernels need no
+ * tail loop.  Anything unexpected keeps the portable scalar stage function.
+ * ---------------------------------------------------------------------- */
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+typedef struct {
+  soxr_rdft_callbacks_t const * cb;
+  stage_fn_t fn[4]; /* vpoly0 .. vpoly3 */
+  stage_fn_t half;  /* half-band decimator (any length 1..16, else portable) */
+  int vw, pad;
+} fir_isa_t;
+
+#if CORE_TYPE & CORE_DBL
+extern soxr_rdft_callbacks_t const _soxr_pffft_sse2_f64_cb, _soxr_pffft_avx_f64_cb, _soxr_pffft_avx2_f64_cb;
+static fir_isa_t const fir_isas[] = {
+  { &_soxr_pffft_avx2_f64_cb, { soxr_f64_vpoly0_avx2, soxr_f64_vpoly1_avx2, soxr_f64_vpoly2_avx2, soxr_f64_vpoly3_avx2 }, soxr_f64_half_avx2, 4, CORE_PAD4 },
+  { &_soxr_pffft_avx_f64_cb,  { soxr_f64_vpoly0_avx,  soxr_f64_vpoly1_avx,  soxr_f64_vpoly2_avx,  soxr_f64_vpoly3_avx  }, soxr_f64_half_avx,  4, CORE_PAD4 },
+  { &_soxr_pffft_sse2_f64_cb, { soxr_f64_vpoly0_sse2, soxr_f64_vpoly1_sse2, soxr_f64_vpoly2_sse2, soxr_f64_vpoly3_sse2 }, soxr_f64_half_sse2, 2, CORE_PAD4 },
+};
+#else
+extern soxr_rdft_callbacks_t const _soxr_pffft_sse_f32_cb, _soxr_pffft_avx_f32_cb, _soxr_pffft_avx2_f32_cb;
+static fir_isa_t const fir_isas[] = {
+  { &_soxr_pffft_avx2_f32_cb, { soxr_f32_vpoly0_avx2, soxr_f32_vpoly1_avx2, soxr_f32_vpoly2_avx2, soxr_f32_vpoly3_avx2 }, soxr_f32_half_avx2, 8, CORE_PAD8 },
+  { &_soxr_pffft_avx_f32_cb,  { soxr_f32_vpoly0_avx,  soxr_f32_vpoly1_avx,  soxr_f32_vpoly2_avx,  soxr_f32_vpoly3_avx  }, soxr_f32_half_avx,  8, CORE_PAD8 },
+  { &_soxr_pffft_sse_f32_cb,  { soxr_f32_vpoly0_sse,  soxr_f32_vpoly1_sse,  soxr_f32_vpoly2_sse,  soxr_f32_vpoly3_sse  }, soxr_f32_half_sse,  4, CORE_PAD4 },
+};
+#endif
+
+static int is_half_fn(stage_fn_t fn)
+{
+  size_t k;
+  for(k = 0; k < array_length(half_firs); ++k)
+    if(half_firs[k].fn == fn) return 1;
+  return 0;
+}
+
+static fir_isa_t const * fir_isa_find(soxr_rdft_callbacks_t const * cb)
+{
+  size_t k;
+  for(k = 0; k < array_length(fir_isas); ++k)
+    if(fir_isas[k].cb == cb) return &fir_isas[k];
+  return NULL;
+}
+#endif
+
 static char const * rate_create(void * channel, void * shared, double io_ratio,
+    double input_rate, double output_rate,
     soxr_quality_spec_t * q_spec, soxr_runtime_spec_t * r_spec, double scale)
 {
   rate_t * engine = (rate_t *) channel;
+  char const * error;
+  int simd_fft, pad = 0;
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+  fir_isa_t const * isa;
+#endif
   engine->selected_core = cr_core;
   /* One CPU selection per FFT/rate engine, no global state or locks. */
   if(soxr_fft_pick_backend((CORE_TYPE & CORE_DBL) != 0,
           &engine->selected_core.rdft_cb))
     return "USE_SIMD requires an unavailable CPU instruction set";
-  {
-    int simd_fft = engine->selected_core.rdft_cb != 0 &&
-      (engine->selected_core.rdft_cb->flags() & RDFT_IS_SIMD);
-    char const * error = _soxr_init(channel, shared, io_ratio, q_spec, r_spec, scale,
-      &engine->selected_core, CORE_TYPE | (simd_fft?CORE_SIMD_DFT : 0));
-#if defined(SOXR_HAVE_INLINE_SIMD_POLY0)
-    if(!error && simd_fft) {
-      int k;
-      for(k = 0; k < engine->num_stages; ++k)
-        if(engine->stages[k].fn == vpoly0)
-          engine->stages[k].fn = vpoly0_simd;
-    }
-#endif
-#if CORE_TYPE & CORE_DBL
-    extern soxr_rdft_callbacks_t const _soxr_pffft_sse2_f64_cb;
-    if (!error && engine->selected_core.rdft_cb == &_soxr_pffft_sse2_f64_cb) {
-      int k;
-      for (k = 0; k < engine->num_stages; ++k) {
-        stage_t * s = &engine->stages[k];
-        int order = s->fn == vpoly1 ? 1 : s->fn == vpoly2 ? 2 :
-                    s->fn == vpoly3 ? 3 : 0;
-        if (s->fn == vpoly0)
-          s->fn = soxr_fast64_vpoly0_sse2;
-        else if (order && soxr_fast64_interp_pack(s, order))
-          s->fn = order == 1 ? soxr_fast64_vpoly1_sse2 :
-                  order == 2 ? soxr_fast64_vpoly2_sse2 :
-                               soxr_fast64_vpoly3_sse2;
-      }
-    }
-#endif
-#if CORE_TYPE & CORE_DBL
-    /* Fast64 AVX and AVX2 always select the external AVX vpoly0 kernel.
-     * Interpolated FIR uses the matching AVX/AVX2 implementation. */
-    if (!error && engine->selected_core.rdft_cb) {
-      extern soxr_rdft_callbacks_t const _soxr_pffft_avx_f64_cb;
-      extern soxr_rdft_callbacks_t const _soxr_pffft_avx2_f64_cb;
-      int avx2 = engine->selected_core.rdft_cb == &_soxr_pffft_avx2_f64_cb;
-      int avx = engine->selected_core.rdft_cb == &_soxr_pffft_avx_f64_cb;
-      if (avx || avx2) {
-        int k;
-        for (k = 0; k < engine->num_stages; ++k) {
-          stage_t * s = &engine->stages[k];
-          int order = s->fn == vpoly1 ? 1 : s->fn == vpoly2 ? 2 :
-                      s->fn == vpoly3 ? 3 : 0;
-          if (s->fn == vpoly0)
-            s->fn = soxr_fast64_vpoly0_avx;
-          else if (order && soxr_fast64_interp_pack(s, order)) {
-            if (avx2)
-              s->fn = order == 1 ? soxr_fast64_vpoly1_avx2 :
-                      order == 2 ? soxr_fast64_vpoly2_avx2 :
-                                   soxr_fast64_vpoly3_avx2;
-            else
-              s->fn = order == 1 ? soxr_fast64_vpoly1_avx :
-                      order == 2 ? soxr_fast64_vpoly2_avx :
-                                   soxr_fast64_vpoly3_avx;
-          }
-        }
-      }
-    }
-#endif
-    return error;
+  simd_fft = engine->selected_core.rdft_cb != 0 &&
+    (engine->selected_core.rdft_cb->flags() & RDFT_IS_SIMD);
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+  isa = fir_isa_find(engine->selected_core.rdft_cb);
+  if(isa) {
+    /* SIMD kernels read the coefficients with aligned loads. */
+    engine->selected_core.mem.alloc  = soxr_pffft_aligned_malloc;
+    engine->selected_core.mem.calloc = soxr_pffft_aligned_calloc;
+    engine->selected_core.mem.free   = soxr_pffft_aligned_free;
+    pad = isa->pad;
   }
+#endif
+  error = _soxr_init(channel, shared, io_ratio, input_rate, output_rate, q_spec, r_spec, scale,
+      &engine->selected_core, CORE_TYPE | (simd_fft? CORE_SIMD_DFT : 0) | pad);
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+  if(!error && isa) {
+    int k;
+    for(k = 0; k < engine->num_stages; ++k) {
+      stage_t * s = &engine->stages[k];
+      int order;
+      if(is_half_fn(s->fn)) { /* half-band decimation by 2 */
+        if(s->n > 0 && isa->half) s->fn = isa->half;
+        continue;
+      }
+      order = s->fn == vpoly0 ? 0 : s->fn == vpoly1 ? 1 :
+                  s->fn == vpoly2 ? 2 : s->fn == vpoly3 ? 3 : -1;
+      if(order < 0 || s->n <= 0 || s->n % isa->vw) continue;
+      if(order > 0) {
+        int const packed = soxr_poly_interp_pack(s, order, isa->vw, (CORE_TYPE & CORE_DBL) != 0);
+        if(packed < 0) { error = "out of memory"; break; }
+        if(!packed) continue;
+      }
+      s->fn = isa->fn[order];
+    }
+  }
+#endif
+  return error;
 }
 
 

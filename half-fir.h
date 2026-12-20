@@ -41,11 +41,14 @@
 /* #elif SIMD_AVX; No good solution found. */
 /* #elif SIMD_NEON; No need: gcc -O3 does a good job by itself. */
 #else
-    #define BEGINNING sample_t sum = input[0] * .5f
-    #define ____ __ __
-    #define __ _ _
-    #define _ sum += (input[-(2*j +1)] + input[(2*j +1)]) * COEFS[j], ++j;
-    #define END output[i] = sum
+    /* Portable scalar path: four independent accumulators (the summation
+     * order differs from the reference, the result only by rounding). */
+    #define BEGINNING sample_t s0 = input[0] * .5f, s1 = 0, s2 = 0, s3 = 0
+    #define TAP(S) S += (input[-(2*j +1)] + input[(2*j +1)]) * COEFS[j], ++j;
+    #define ____ TAP(s0) TAP(s1) TAP(s2) TAP(s3)
+    #define __ TAP(s0) TAP(s1)
+    #define _ TAP(s0)
+    #define END output[i] = (s0 + s1) + (s2 + s3)
 #endif
 
 
@@ -68,6 +71,7 @@ static void FUNCTION_H(stage_t * p, fifo_t * output_fifo)
 
 
 #undef _
+#undef TAP
 #undef __
 #undef ____
 #undef BEGINNING

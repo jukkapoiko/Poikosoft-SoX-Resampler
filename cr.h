@@ -20,6 +20,7 @@
 #define soxr_cr_included
 
 #include "soxr-dd-fft.h"
+#include "ddx.h"
 
 #define  FIFO_SIZE_T int
 #include "fifo.h"
@@ -79,11 +80,12 @@ typedef struct {
 
 typedef struct { /* So generated filter coefs may be shared between channels */
   real * poly_fir_coefs;
-  real * poly_fir_simd_coefs; /* Optional AVX or AVX2 interpolation layout. */
+  real * poly_fir_simd_coefs; /* Optional planar interpolation layout (SIMD kernels). */
+  int poly_fir_simd_vw, poly_fir_simd_order; /* Layout parameters of the above. */
   soxr_dd_t * poly_dd;
-  dft_filter_t dft_filter[2];
-  soxr_dd_scalar_plan * extreme_scalar_plans[2];
-  soxr_dd_avx2_plan * extreme_fft_plans[2]; /* Immutable, shared within this resampler only. */
+  dft_filter_t dft_filter[3];
+  ddx_plan * extreme_plans[3]; /* DFT plans: immutable, shared within this resampler only. */
+  double * extreme_pack; /* Extreme polyphase FIR coefficients packed for the SIMD kernels. */
 } rate_shared_t;
 
 typedef double float_step_t; /* Or long double or __float128. */
@@ -97,11 +99,19 @@ typedef union { /* Fixed point arithmetic */
 #define fraction fix.ms.parts.ls
 #define whole    fix.ms.all
 
+static inline double soxr_clock_x53(uint32_t frac, uint64_t sub, int phase_bits)
+{
+  uint64_t const w = ((uint64_t) frac << 32) | (sub >> 32);
+  return (double)(int64_t)((w << phase_bits) >> 11) * (1.0 / 9007199254740992.0);
+}
+
 #define CORE_DBL       1
 #define CORE_SIMD_POLY 2
 #define CORE_SIMD_HALF 4
 #define CORE_SIMD_DFT  8
 #define CORE_DD        16 /* Extreme: 2-double samples and coefficients */
+#define CORE_PAD4      32 /* Pad the polyphase FIR length to a multiple of 4 (SIMD kernels) */
+#define CORE_PAD8      64 /* Pad the polyphase FIR length to a multiple of 8 (AVX/AVX2 float) */
 #define LOG2_SIZEOF_REAL(core_flags) (((core_flags) & CORE_DD) ? 4 : 2 + ((core_flags) & 1))
 
 typedef int core_flags_t;
@@ -115,15 +125,10 @@ typedef int core_flags_t;
 typedef struct stage {
   int num;
   /* Extreme-only SIMD callbacks; initialized once per channel engine. */
-  soxr_dd_fft_fn extreme_fft;
-  soxr_dd_convolve_fn extreme_convolve;
-  bool extreme_use_sse2;
-  bool extreme_use_avx;
-  soxr_dd_scalar_plan * extreme_scalar_plan; /* Owned by rate_shared_t. */
-  soxr_dd_avx2_plan * extreme_fft_plan; /* Engine-local; immutable after init. */
-  soxr_dd_complex * extreme_dft_workspace; /* Reused by this DFT stage. */
-  void *extreme_poly0_packed_coefs; /* Stage-local AVX2 packed DD coefficient plan. */
-  bool extreme_poly0_pack_attempted;
+  ddx_ops_t const * extreme_ops; /* Instruction set of the Extreme DFT kernels. */
+  struct ddx_stage_ops const * extreme_kernels; /* ... and of its FIR kernels. */
+  ddx_plan const * extreme_plan; /* DFT stage plan, owned by rate_shared_t. */
+  double * extreme_dft_workspace; /* DFT stage scratch (aligned), owned by the stage. */
   char const ** runtime_error; /* Parent engine sticky OOM state. */
 
   /* Common to all stage types: */
@@ -158,6 +163,18 @@ static __inline void soxr_stage_oom(stage_t *p)
   if(p->runtime_error && !*p->runtime_error)
     *p->runtime_error = "out of memory";
 }
+
+/* Extreme (double-double) FIR kernels of one instruction set (ddx-*.c). */
+typedef struct ddx_stage_ops {
+  void (*poly0)(stage_t *, fifo_t *);
+  void (*poly1)(stage_t *, fifo_t *);
+  void (*poly2)(stage_t *, fifo_t *);
+  void (*poly3)(stage_t *, fifo_t *);
+  int (*pack)(stage_t *, int order); /* builds shared->extreme_pack; 0 = ok */
+  void (*half)(stage_t *, fifo_t *); /* half-band decimation by 2 */
+} ddx_stage_ops_t;
+extern ddx_stage_ops_t const soxr_ddx_stage_scalar, soxr_ddx_stage_sse2,
+    soxr_ddx_stage_avx, soxr_ddx_stage_avx2;
 
 #define stage_occupancy(s) max(0, fifo_occupancy(&(s)->fifo) - (s)->pre_post)
 #define stage_read_p(s) ((sample_t *)fifo_read_ptr(&(s)->fifo) + (s)->pre)
@@ -204,6 +221,7 @@ char const * _soxr_init(
   rate_t * const p, /* Per audio channel.                            */
   rate_shared_t * const shared, /* Between channels (undergoing same rate change)*/
   double const io_ratio, /* Input rate divided by output rate.            */
+  double const input_rate, double const output_rate,
   soxr_quality_spec_t const * const q_spec,
   soxr_runtime_spec_t const * const r_spec,
   double multiplier, /* Linear gain to apply during conversion.   1   */
@@ -213,26 +231,45 @@ char const * _soxr_init(
 void _soxr_process(struct rate * p, size_t olen);
 bool soxr_stage_process(stage_t *, bool);
 void soxr_dd_dft_stage(stage_t *, fifo_t *);
-/* Optional AVX / AVX2 polynomial FIR, preserving scalar remainder taps. */
-int soxr_fast64_interp_pack(stage_t *, int);
-void soxr_fast64_vpoly0_sse2(stage_t *, fifo_t *);
-void soxr_fast64_vpoly1_sse2(stage_t *, fifo_t *);
-void soxr_fast64_vpoly2_sse2(stage_t *, fifo_t *);
-void soxr_fast64_vpoly3_sse2(stage_t *, fifo_t *);
-void soxr_fast64_vpoly0_avx(stage_t *, fifo_t *);
-void soxr_fast64_vpoly1_avx(stage_t *, fifo_t *);
-void soxr_fast64_vpoly2_avx(stage_t *, fifo_t *);
-void soxr_fast64_vpoly3_avx(stage_t *, fifo_t *);
-void soxr_fast64_vpoly1_avx2(stage_t *, fifo_t *);
-void soxr_fast64_vpoly2_avx2(stage_t *, fifo_t *);
-void soxr_fast64_vpoly3_avx2(stage_t *, fifo_t *);
+/* Polyphase FIR kernels per sample type and instruction set (fir-*.c).
+ * The interpolating kernels need the planar copy from soxr_poly_interp_pack
+ * (returns 1 = packed, 0 = filter not usable by the SIMD kernel, -1 = out of memory). */
+int soxr_poly_interp_pack(stage_t *, int order, int vw, int is_double);
+/* Half-band decimation kernels (half-*.c); stage->n is the filter length. */
+void soxr_f32_half_sse(stage_t *, fifo_t *);
+void soxr_f32_half_avx(stage_t *, fifo_t *);
+void soxr_f32_half_avx2(stage_t *, fifo_t *);
+void soxr_f64_half_sse2(stage_t *, fifo_t *);
+void soxr_f64_half_avx(stage_t *, fifo_t *);
+void soxr_f64_half_avx2(stage_t *, fifo_t *);
+void soxr_f32_vpoly0_sse(stage_t *, fifo_t *);
+void soxr_f32_vpoly1_sse(stage_t *, fifo_t *);
+void soxr_f32_vpoly2_sse(stage_t *, fifo_t *);
+void soxr_f32_vpoly3_sse(stage_t *, fifo_t *);
+void soxr_f32_vpoly0_avx(stage_t *, fifo_t *);
+void soxr_f32_vpoly1_avx(stage_t *, fifo_t *);
+void soxr_f32_vpoly2_avx(stage_t *, fifo_t *);
+void soxr_f32_vpoly3_avx(stage_t *, fifo_t *);
+void soxr_f32_vpoly0_avx2(stage_t *, fifo_t *);
+void soxr_f32_vpoly1_avx2(stage_t *, fifo_t *);
+void soxr_f32_vpoly2_avx2(stage_t *, fifo_t *);
+void soxr_f32_vpoly3_avx2(stage_t *, fifo_t *);
+void soxr_f64_vpoly0_sse2(stage_t *, fifo_t *);
+void soxr_f64_vpoly1_sse2(stage_t *, fifo_t *);
+void soxr_f64_vpoly2_sse2(stage_t *, fifo_t *);
+void soxr_f64_vpoly3_sse2(stage_t *, fifo_t *);
+void soxr_f64_vpoly0_avx(stage_t *, fifo_t *);
+void soxr_f64_vpoly1_avx(stage_t *, fifo_t *);
+void soxr_f64_vpoly2_avx(stage_t *, fifo_t *);
+void soxr_f64_vpoly3_avx(stage_t *, fifo_t *);
+void soxr_f64_vpoly0_avx2(stage_t *, fifo_t *);
+void soxr_f64_vpoly1_avx2(stage_t *, fifo_t *);
+void soxr_f64_vpoly2_avx2(stage_t *, fifo_t *);
+void soxr_f64_vpoly3_avx2(stage_t *, fifo_t *);
 /* Dedicated AVX2+FMA3 Extreme FIR kernels; never called on unsupported CPUs. */
-void soxr_dd_half_avx2(stage_t *, fifo_t *);
-void soxr_dd_poly0_avx2(stage_t *, fifo_t *);
-void soxr_dd_poly0_avx(stage_t *, fifo_t *);
-void soxr_dd_poly0_pack_destroy(void *);
-void soxr_dd_poly_interp_avx2(stage_t *, fifo_t *, int);
-soxr_dd_t * soxr_prepare_poly_full_dd(const soxr_dd_t *, int, int, int, double, int);
+/* The last argument is the (padded) FIR length of the result: zero coefficients are
+ * added at the oldest taps, like prepare_poly_fir_coefs does for the Fast engines. */
+soxr_dd_t * soxr_prepare_poly_full_dd(const soxr_dd_t *, int, int, int, double, int, int);
 real * _soxr_input(struct rate * p, real const * samples, size_t n);
 real const * _soxr_output(struct rate * p, real * samples, size_t * n0);
 void _soxr_flush(struct rate * p);

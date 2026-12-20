@@ -683,39 +683,35 @@ static void radb3_ps(int ido, int l1, const v4sf * RESTRICT cc, v4sf * RESTRICT 
 } /* radb3 */
 #endif
 
-static NEVER_INLINE(void) radf4_ps(int ido, int l1, const v4sf * RESTRICT cc, v4sf * RESTRICT ch,
-                                   const float * RESTRICT wa1, const float * RESTRICT wa2, const float * RESTRICT wa3)
+/* Complete each radix-4 block before moving on. Keeping its first, interior
+ * and last butterflies together avoids three strided passes over the buffers.
+ * The FFT ping-pong buffers do not overlap; each output keeps its original
+ * arithmetic order, twiddle values and FMA policy. */
+static ALWAYS_INLINE(void) radf4_impl(int ido, int l1, const v4sf * RESTRICT cc,
+    v4sf * RESTRICT ch, const float * RESTRICT wa1,
+    const float * RESTRICT wa2, const float * RESTRICT wa3)
 {
   static const float minus_hsqt2 = (float) - 0.7071067811865475;
   int i, k, l1ido = l1 * ido;
-  {
-    const v4sf * RESTRICT cc_ = cc, *RESTRICT cc_end = cc + l1ido;
-    v4sf * RESTRICT ch_ = ch;
-    while(cc < cc_end) {
-      /* this loop represents between 25% and 40% of total radf4_ps cost ! */
-      v4sf a0 = cc[0], a1 = cc[l1ido];
-      v4sf a2 = cc[2 * l1ido], a3 = cc[3 * l1ido];
-      v4sf tr1 = VADD(a1, a3);
-      v4sf tr2 = VADD(a0, a2);
-      ch[2 * ido - 1] = VSUB(a0, a2);
-      ch[2 * ido] = VSUB(a3, a1);
-      ch[0] = VADD(tr1, tr2);
-      ch[4 * ido - 1] = VSUB(tr2, tr1);
-      cc += ido; ch += 4 * ido;
-    }
-    cc = cc_; ch = ch_;
-  }
-  if(ido < 2) return;
-  if(ido != 2) {
-    for(k = 0; k < l1ido; k += ido) {
-      const v4sf * RESTRICT pc = (v4sf *)(cc + 1 + k);
-      for(i = 2; i < ido; i += 2, pc += 2) {
+  for (k = 0; k < l1; ++k, cc += ido, ch += 4 * ido) {
+    v4sf a0 = cc[0], a1 = cc[l1ido];
+    v4sf a2 = cc[2 * l1ido], a3 = cc[3 * l1ido];
+    v4sf tr1 = VADD(a1, a3);
+    v4sf tr2 = VADD(a0, a2);
+    ch[2 * ido - 1] = VSUB(a0, a2);
+    ch[2 * ido] = VSUB(a3, a1);
+    ch[0] = VADD(tr1, tr2);
+    ch[4 * ido - 1] = VSUB(tr2, tr1);
+    if (ido == 1) continue;
+    if (ido != 2) {
+      const v4sf * RESTRICT pc = cc + 1;
+      for (i = 2; i < ido; i += 2, pc += 2) {
         int ic = ido - i;
         v4sf wr, wi, cr2, ci2, cr3, ci3, cr4, ci4;
         v4sf tr1, ti1, tr2, ti2, tr3, ti3, tr4, ti4;
 
-        cr2 = pc[1 * l1ido + 0];
-        ci2 = pc[1 * l1ido + 1];
+        cr2 = pc[l1ido + 0];
+        ci2 = pc[l1ido + 1];
         wr = LD_PS1(wa1[i - 2]);
         wi = LD_PS1(wa1[i - 1]);
         VCPLXMULCONJ(cr2, ci2, wr, wi);
@@ -738,82 +734,72 @@ static NEVER_INLINE(void) radf4_ps(int ido, int l1, const v4sf * RESTRICT cc, v4
         tr4 = VSUB(cr4, cr2);
         tr2 = VADD(pc[0], cr3);
         tr3 = VSUB(pc[0], cr3);
-        ch[i - 1 + 4 * k] = VADD(tr1, tr2);
-        ch[ic - 1 + 4 * k + 3 * ido] = VSUB(tr2, tr1); /* at this point tr1 and tr2 can be disposed */
+        ch[i - 1] = VADD(tr1, tr2);
+        ch[ic - 1 + 3 * ido] = VSUB(tr2, tr1); /* at this point tr1 and tr2 can be disposed */
         ti1 = VADD(ci2, ci4);
         ti4 = VSUB(ci2, ci4);
-        ch[i - 1 + 4 * k + 2 * ido] = VADD(ti4, tr3);
-        ch[ic - 1 + 4 * k + 1 * ido] = VSUB(tr3, ti4); /* dispose tr3, ti4 */
+        ch[i - 1 + 2 * ido] = VADD(ti4, tr3);
+        ch[ic - 1 + ido] = VSUB(tr3, ti4); /* dispose tr3, ti4 */
         ti2 = VADD(pc[1], ci3);
         ti3 = VSUB(pc[1], ci3);
-        ch[i + 4 * k] = VADD(ti1, ti2);
-        ch[ic + 4 * k + 3 * ido] = VSUB(ti1, ti2);
-        ch[i + 4 * k + 2 * ido] = VADD(tr4, ti3);
-        ch[ic + 4 * k + 1 * ido] = VSUB(tr4, ti3);
+        ch[i] = VADD(ti1, ti2);
+        ch[ic + 3 * ido] = VSUB(ti1, ti2);
+        ch[i + 2 * ido] = VADD(tr4, ti3);
+        ch[ic + ido] = VSUB(tr4, ti3);
       }
     }
-    if(ido % 2 == 1) return;
+    if ((ido & 1) == 0) {
+      v4sf a = cc[ido - 1 + l1ido], b = cc[ido - 1 + 3 * l1ido];
+      v4sf c = cc[ido - 1], d = cc[ido - 1 + 2 * l1ido];
+      v4sf ti1 = SVMUL(minus_hsqt2, VADD(a, b));
+      v4sf tr1 = SVMUL(minus_hsqt2, VSUB(b, a));
+      ch[ido - 1] = VADD(tr1, c);
+      ch[ido - 1 + 2 * ido] = VSUB(c, tr1);
+      ch[ido] = VSUB(ti1, d);
+      ch[3 * ido] = VADD(ti1, d);
+    }
   }
-  for(k = 0; k < l1ido; k += ido) {
-    v4sf a = cc[ido - 1 + k + l1ido], b = cc[ido - 1 + k + 3 * l1ido];
-    v4sf c = cc[ido - 1 + k], d = cc[ido - 1 + k + 2 * l1ido];
-    v4sf ti1 = SVMUL(minus_hsqt2, VADD(a, b));
-    v4sf tr1 = SVMUL(minus_hsqt2, VSUB(b, a));
-    ch[ido - 1 + 4 * k] = VADD(tr1, c);
-    ch[ido - 1 + 4 * k + 2 * ido] = VSUB(c, tr1);
-    ch[4 * k + 1 * ido] = VSUB(ti1, d);
-    ch[4 * k + 3 * ido] = VADD(ti1, d);
-  }
-} /* radf4 */
+}
 
-
-static NEVER_INLINE(void) radb4_ps(int ido, int l1, const v4sf * RESTRICT cc, v4sf * RESTRICT ch,
-                                   const float * RESTRICT wa1, const float * RESTRICT wa2, const float * RESTRICT wa3)
+static ALWAYS_INLINE(void) radb4_impl(int ido, int l1, const v4sf * RESTRICT cc,
+    v4sf * RESTRICT ch, const float * RESTRICT wa1,
+    const float * RESTRICT wa2, const float * RESTRICT wa3)
 {
   static const float minus_sqrt2 = (float) - 1.414213562373095;
   static const float two = 2.f;
   int i, k, l1ido = l1 * ido;
   v4sf ci2, ci3, ci4, cr2, cr3, cr4, ti1, ti2, ti3, ti4, tr1, tr2, tr3, tr4;
-  {
-    const v4sf * RESTRICT cc_ = cc, *RESTRICT ch_end = ch + l1ido;
-    v4sf * ch_ = ch;
-    while(ch < ch_end) {
-      v4sf a = cc[0], b = cc[4 * ido - 1];
-      v4sf c = cc[2 * ido], d = cc[2 * ido - 1];
-      tr3 = SVMUL(two, d);
-      tr2 = VADD(a, b);
-      tr1 = VSUB(a, b);
-      tr4 = SVMUL(two, c);
-      ch[0 * l1ido] = VADD(tr2, tr3);
-      ch[2 * l1ido] = VSUB(tr2, tr3);
-      ch[1 * l1ido] = VSUB(tr1, tr4);
-      ch[3 * l1ido] = VADD(tr1, tr4);
+  for (k = 0; k < l1; ++k, cc += 4 * ido, ch += ido) {
+    v4sf a = cc[0], b = cc[4 * ido - 1];
+    v4sf c = cc[2 * ido], d = cc[2 * ido - 1];
+    tr3 = SVMUL(two, d);
+    tr2 = VADD(a, b);
+    tr1 = VSUB(a, b);
+    tr4 = SVMUL(two, c);
+    ch[0] = VADD(tr2, tr3);
+    ch[2 * l1ido] = VSUB(tr2, tr3);
+    ch[l1ido] = VSUB(tr1, tr4);
+    ch[3 * l1ido] = VADD(tr1, tr4);
+    if (ido == 1) continue;
+    if (ido != 2) {
+      const v4sf * RESTRICT pc = cc;
+      v4sf * RESTRICT ph = ch + 1;
+      for (i = 2; i < ido; i += 2) {
 
-      cc += 4 * ido; ch += ido;
-    }
-    cc = cc_; ch = ch_;
-  }
-  if(ido < 2) return;
-  if(ido != 2) {
-    for(k = 0; k < l1ido; k += ido) {
-      const v4sf * RESTRICT pc = (v4sf *)(cc - 1 + 4 * k);
-      v4sf * RESTRICT ph = (v4sf *)(ch + k + 1);
-      for(i = 2; i < ido; i += 2) {
-
-        tr1 = VSUB(pc[i], pc[4 * ido - i]);
-        tr2 = VADD(pc[i], pc[4 * ido - i]);
-        ti4 = VSUB(pc[2 * ido + i], pc[2 * ido - i]);
-        tr3 = VADD(pc[2 * ido + i], pc[2 * ido - i]);
+        tr1 = VSUB(pc[i - 1], pc[4 * ido - i - 1]);
+        tr2 = VADD(pc[i - 1], pc[4 * ido - i - 1]);
+        ti4 = VSUB(pc[2 * ido + i - 1], pc[2 * ido - i - 1]);
+        tr3 = VADD(pc[2 * ido + i - 1], pc[2 * ido - i - 1]);
         ph[0] = VADD(tr2, tr3);
         cr3 = VSUB(tr2, tr3);
 
-        ti3 = VSUB(pc[2 * ido + i + 1], pc[2 * ido - i + 1]);
-        tr4 = VADD(pc[2 * ido + i + 1], pc[2 * ido - i + 1]);
+        ti3 = VSUB(pc[2 * ido + i], pc[2 * ido - i]);
+        tr4 = VADD(pc[2 * ido + i], pc[2 * ido - i]);
         cr2 = VSUB(tr1, tr4);
         cr4 = VADD(tr1, tr4);
 
-        ti1 = VADD(pc[i + 1], pc[4 * ido - i + 1]);
-        ti2 = VSUB(pc[i + 1], pc[4 * ido - i + 1]);
+        ti1 = VADD(pc[i], pc[4 * ido - i]);
+        ti2 = VSUB(pc[i], pc[4 * ido - i]);
 
         ph[1] = VADD(ti2, ti3); ph += l1ido;
         ci3 = VSUB(ti2, ti3);
@@ -830,22 +816,46 @@ static NEVER_INLINE(void) radb4_ps(int ido, int l1, const v4sf * RESTRICT cc, v4
         ph[1] = ci4; ph = ph - 3 * l1ido + 2;
       }
     }
-    if(ido % 2 == 1) return;
+    if ((ido & 1) == 0) {
+      int i0 = ido;
+      v4sf c = cc[i0 - 1], d = cc[i0 + 2 * ido - 1];
+      v4sf a = cc[i0 + 0], b = cc[i0 + 2 * ido + 0];
+      tr1 = VSUB(c, d);
+      tr2 = VADD(c, d);
+      ti1 = VADD(b, a);
+      ti2 = VSUB(b, a);
+      ch[ido - 1] = VADD(tr2, tr2);
+      ch[ido - 1 + l1ido] = SVMUL(minus_sqrt2, VSUB(ti1, tr1));
+      ch[ido - 1 + 2 * l1ido] = VADD(ti2, ti2);
+      ch[ido - 1 + 3 * l1ido] = SVMUL(minus_sqrt2, VADD(ti1, tr1));
+    }
   }
-  for(k = 0; k < l1ido; k += ido) {
-    int i0 = 4 * k + ido;
-    v4sf c = cc[i0 - 1], d = cc[i0 + 2 * ido - 1];
-    v4sf a = cc[i0 + 0], b = cc[i0 + 2 * ido + 0];
-    tr1 = VSUB(c, d);
-    tr2 = VADD(c, d);
-    ti1 = VADD(b, a);
-    ti2 = VSUB(b, a);
-    ch[ido - 1 + k + 0 * l1ido] = VADD(tr2, tr2);
-    ch[ido - 1 + k + 1 * l1ido] = SVMUL(minus_sqrt2, VSUB(ti1, tr1));
-    ch[ido - 1 + k + 2 * l1ido] = VADD(ti2, ti2);
-    ch[ido - 1 + k + 3 * l1ido] = SVMUL(minus_sqrt2, VADD(ti1, tr1));
+}
+
+/* Specialize the two small-stride radix-4 stages (ido == 1 and ido == 4).
+ * Their position is reversed for the inverse FFT. Keep larger stages shared
+ * to limit code size while removing address/loop overhead from these cases. */
+static NEVER_INLINE(void) radf4_ps(int ido, int l1, const v4sf * RESTRICT cc,
+    v4sf * RESTRICT ch, const float * RESTRICT wa1,
+    const float * RESTRICT wa2, const float * RESTRICT wa3)
+{
+  switch (ido) {
+    case 1: radf4_impl(1, l1, cc, ch, wa1, wa2, wa3); break;
+    case 4: radf4_impl(4, l1, cc, ch, wa1, wa2, wa3); break;
+    default: radf4_impl(ido, l1, cc, ch, wa1, wa2, wa3); break;
   }
-} /* radb4 */
+}
+
+static NEVER_INLINE(void) radb4_ps(int ido, int l1, const v4sf * RESTRICT cc,
+    v4sf * RESTRICT ch, const float * RESTRICT wa1,
+    const float * RESTRICT wa2, const float * RESTRICT wa3)
+{
+  switch (ido) {
+    case 1: radb4_impl(1, l1, cc, ch, wa1, wa2, wa3); break;
+    case 4: radb4_impl(4, l1, cc, ch, wa1, wa2, wa3); break;
+    default: radb4_impl(ido, l1, cc, ch, wa1, wa2, wa3); break;
+  }
+}
 
 #if 0
 static void radf5_ps(int ido, int l1, const v4sf * RESTRICT cc, v4sf * RESTRICT ch,
@@ -1152,7 +1162,36 @@ static int decompose(int n, int * ifac, const int * ntryh) {
   return nf;
 }
 
-
+/* cos and sin of 2*pi*num/den, accurate to about 0.6 ulp of double (and correctly rounded
+ * after the conversion to float).  The fraction is reduced to [0, pi/4] with integer
+ * arithmetic (exact); the remaining angle is formed as a double-double product and libm is
+ * evaluated at its high part with a first-order correction for the low part.  The previous
+ * code rounded the angle itself (to float in the float builds), which put several ulp of
+ * error into every twiddle factor.  Only used while a setup is created. */
+static void pffft_twiddle(long long num, long long den, double * pc, double * ps)
+{
+  static const double pi2_hi = 1.570796326794896558e+00, pi2_lo = 6.123233995736766036e-17;
+  long long q, rem, m;
+  double u, ulo, th, tl, c0, s0, c, s;
+  int swap;
+  num %= den; if(num < 0) num += den;
+  q = (4 * num) / den; rem = 4 * num - q * den;      /* angle = (pi/2) * (q + rem/den) */
+  swap = 2 * rem > den;
+  m = swap ? den - rem : rem;                          /* theta = (pi/2) * m/den <= pi/4 */
+  u = (double) m / (double) den;
+  ulo = fma(-u, (double) den, (double) m) / (double) den;
+  th = pi2_hi * u;
+  tl = fma(pi2_hi, u, -th) + pi2_hi * ulo + pi2_lo * u;
+  c0 = (cos)(th); s0 = (sin)(th);   /* (name): the float builds #define cos/sin to cosf/sinf */
+  c = c0 - s0 * tl; s = s0 + c0 * tl;
+  if(swap) { double t = c; c = s; s = t; }
+  switch((int) q) {
+    case 0: *pc = c; *ps = s; break;
+    case 1: *pc = -s; *ps = c; break;
+    case 2: *pc = -c; *ps = -s; break;
+    default: *pc = s; *ps = -c; break;
+  }
+}
 
 static void rffti1_ps(int n, float * wa, int * ifac)
 {
@@ -1176,10 +1215,12 @@ static void rffti1_ps(int n, float * wa, int * ifac)
       ld += l1;
       argld = (float) ld * argh;
       for(ii = 3; ii <= ido; ii += 2) {
+        double c_, s_;
         i += 2;
-        fi += 1;
-        wa[i - 2] = cos((float) fi * argld);
-        wa[i - 1] = sin((float) fi * argld);
+        fi += 1;        
+        pffft_twiddle((long long) fi * ld, n, &c_, &s_);
+        wa[i - 2] = (float) c_;
+        wa[i - 1] = (float) s_;        
       }
       is += ido;
     }
@@ -1212,10 +1253,12 @@ void cffti1_ps(int n, float * wa, int * ifac)
       ld += l1;
       argld = (float) ld * argh;
       for(ii = 4; ii <= idot; ii += 2) {
+        double c_, s_;
         i += 2;
         fi += 1;
-        wa[i - 1] = cos((float) fi * argld);
-        wa[i] = sin((float) fi * argld);
+        pffft_twiddle((long long) fi * ld, n, &c_, &s_);
+        wa[i - 1] = (float) c_;
+        wa[i] = (float) s_;   
       }
       if(ip > 5) {
         wa[i1 - 1] = wa[i - 1];
@@ -1314,9 +1357,11 @@ PFFFT_Setup * pffft_new_setup(int N, pffft_transform_t transform) {
       int i = k / SIMD_SZ;
       int j = k % SIMD_SZ;
       for(m = 0; m < SIMD_SZ - 1; ++m) {
-        float A = (float)(-2 * M_PI * (m + 1) * k / N);
-        s->e[(2 * (i * 3 + m) + 0) * SIMD_SZ + j] = cos(A);
-        s->e[(2 * (i * 3 + m) + 1) * SIMD_SZ + j] = sin(A);
+
+        double c_, s_;
+        pffft_twiddle(-(long long)(m + 1) * k, N, &c_, &s_);
+        s->e[(2 * (i * 3 + m) + 0) * SIMD_SZ + j] = (float) c_;
+        s->e[(2 * (i * 3 + m) + 1) * SIMD_SZ + j] = (float) s_;
       }
     }
     rffti1_ps(N / SIMD_SZ, s->twiddle, s->ifac);
@@ -1325,9 +1370,11 @@ PFFFT_Setup * pffft_new_setup(int N, pffft_transform_t transform) {
       int i = k / SIMD_SZ;
       int j = k % SIMD_SZ;
       for(m = 0; m < SIMD_SZ - 1; ++m) {
-        float A = (float)(-2 * M_PI * (m + 1) * k / N);
-        s->e[(2 * (i * 3 + m) + 0) * SIMD_SZ + j] = cos(A);
-        s->e[(2 * (i * 3 + m) + 1) * SIMD_SZ + j] = sin(A);
+
+        double c_, s_;
+        pffft_twiddle(-(long long)(m + 1) * k, N, &c_, &s_);
+        s->e[(2 * (i * 3 + m) + 0) * SIMD_SZ + j] = (float) c_;
+        s->e[(2 * (i * 3 + m) + 1) * SIMD_SZ + j] = (float) s_;
       }
     }
     cffti1_ps(N / SIMD_SZ, s->twiddle, s->ifac);
@@ -1697,8 +1744,8 @@ static NEVER_INLINE(void) pffft_real_preprocess(int Ncvec, const v4sf * in, v4sf
 
 
 static
-void pffft_transform_internal(PFFFT_Setup * setup, const float * finput, float * foutput, v4sf * scratch,
-                             pffft_direction_t direction, int ordered) {
+void pffft_transform_internal_x(PFFFT_Setup * setup, const float * finput, float * foutput, v4sf * scratch,
+                             pffft_direction_t direction, int ordered, void ** nc) {
   int k, Ncvec = setup->Ncvec;
   int nf_odd = (setup->ifac[1] & 1);
 
@@ -1758,6 +1805,10 @@ void pffft_transform_internal(PFFFT_Setup * setup, const float * finput, float *
   }
 
   if(buff[ib] != voutput) {
+    if(nc) { /* caller accepts the result in the other buffer: no copy-back */
+      *nc = buff[ib];
+      return;
+    }
     /* extra copy required -- this situation should only happen when finput == foutput */
     assert(finput == foutput);
     for(k = 0; k < Ncvec; ++k) {
@@ -1767,6 +1818,13 @@ void pffft_transform_internal(PFFFT_Setup * setup, const float * finput, float *
     ib = !ib;
   }
   assert(buff[ib] == voutput);
+  if(nc) *nc = voutput;
+}
+
+static
+void pffft_transform_internal(PFFFT_Setup * setup, const float * finput, float * foutput, v4sf * scratch,
+                             pffft_direction_t direction, int ordered) {
+  pffft_transform_internal_x(setup, finput, foutput, scratch, direction, ordered, NULL);
 }
 
 #if 0
@@ -1986,6 +2044,17 @@ static
 void pffft_transform_ordered(PFFFT_Setup * setup, const float * input, float * output, float * work, pffft_direction_t direction) {
   pffft_transform_internal(setup, input, output, (v4sf *) work, direction, 1);
 }
+
+#if !defined(PFFFT_SIMD_DISABLE)
+/* In-place unordered transform of `data` using `work` as ping-pong buffer, without the final copy-back:
+   returns the buffer (data or work) that holds the result. */
+static
+void * pffft_transform_nc(PFFFT_Setup * setup, float * data, float * work, pffft_direction_t direction) {
+  void * res = NULL;
+  pffft_transform_internal_x(setup, data, data, (v4sf *) work, direction, 0, &res);
+  return res;
+}
+#endif
 
 #endif
 

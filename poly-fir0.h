@@ -24,22 +24,28 @@
   #define BEGINNING v4_t sum = vZero(); \
       v4_t const * const __restrict coefs = (v4_t *)COEFS + N * rem;
   #define _ sum = vMac(vLdu(at+j*4), coefs[j], sum), ++j;
+  #define _4 _ _ _ _
   #define END vStorSum(output+i, sum)
   #define cc(n) case n: core(n); break
   #define CORE(n) switch (n) {cc(2); cc(3); cc(4); cc(5); cc(6); default: core(n);}
 #else
+  /* Portable scalar path: four independent accumulators break the serial
+   * add dependency (the summation order differs from the reference, which
+   * changes the result only within rounding error). */
   #define N FIR_LENGTH
-    #define BEGINNING sample_t sum = 0; \
+    #define BEGINNING sample_t s0 = 0, s1 = 0, s2 = 0, s3 = 0; \
         sample_t const * const __restrict coefs = (sample_t *)COEFS + N * rem;
-    #define _ sum += coefs[j]*at[j], ++j;
-    #define END output[i] = sum
+    #define TAP(S) S += coefs[j]*at[j], ++j;
+    #define _ TAP(s0)
+    #define _4 TAP(s0) TAP(s1) TAP(s2) TAP(s3)
+    #define END output[i] = (s0 + s1) + (s2 + s3)
   #define CORE(n) core(n)
 #endif
 
 /* Maintain quotient and remainder incrementally instead of dividing
  * for each output sample; floating-point arithmetic is unchanged. */
 #define core(n) \
-  for (i = 0; at < num_in * p->L; ++i, at += step) { \
+  for (i = 0; i < num_out; ++i) { \
     sample_t const * const __restrict at = input + div; \
     int j = 0; BEGINNING; CONVOLVE(n); END; \
     div += step_div; \
@@ -68,6 +74,8 @@ static void FUNCTION(stage_t * p, fifo_t * output_fifo)
 }
 
 #undef _
+#undef _4
+#undef TAP
 #undef CORE
 #undef cc
 #undef core

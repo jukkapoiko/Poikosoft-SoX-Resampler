@@ -25,6 +25,7 @@
 #include "soxr.h"
 #include "data-io.h"
 #include "internal.h"
+#include "soxr-config.h"
 
 #if defined(_MSC_VER) && !defined(__clang__)
   #define SOXR_RATE_ISFINITE(x) _finite(x)
@@ -86,35 +87,10 @@ typedef void(*deinterleave_t)(sample_t * *dest,
 typedef size_t(*interleave_t)(soxr_datatype_t data_type, void * *dest,
     sample_t const * const * src, size_t, unsigned, unsigned long *);
 
-/* Format-specific adapters keep indirect I/O calls ABI-compatible. */
-static void typed_deinterleave_f(sample_t ** dest, soxr_datatype_t type,
-    void const ** src, size_t n, unsigned channels)
-{
-  _soxr_deinterleave_f((float **) dest, type, src, n, channels);
-}
-static void typed_deinterleave_d(sample_t ** dest, soxr_datatype_t type,
-    void const ** src, size_t n, unsigned channels)
-{
-  _soxr_deinterleave((double **) dest, type, src, n, channels);
-}
-static size_t typed_interleave_f(soxr_datatype_t type, void ** dest,
-    sample_t const * const * src, size_t n, unsigned channels,
-    unsigned long * seed)
-{
-  return _soxr_interleave_f(type, dest,
-      (float const * const *) src, n, channels, seed);
-}
-static size_t typed_interleave_d(soxr_datatype_t type, void ** dest,
-    sample_t const * const * src, size_t n, unsigned channels,
-    unsigned long * seed)
-{
-  return _soxr_interleave(type, dest,
-      (double const * const *) src, n, channels, seed);
-}
-
 struct soxr {
   unsigned num_channels;
   double io_ratio;
+  double exact_input_rate, exact_output_rate;
   soxr_error_t error;
   soxr_quality_spec_t q_spec;
   soxr_io_spec_t io_spec;
@@ -171,9 +147,11 @@ soxr_quality_spec_t soxr_quality_spec(unsigned long recipe, unsigned long flags)
         flags |= SOXR_EXTREME;
     }
 
-    flags |= q < SOXR_LSR0Q || q == SOXR_64_BITQ ? RESET_ON_CLEAR : 0;
+    flags |= RESET_ON_CLEAR;
     p->phase_response = "\62\31\144"[(recipe & 0x30) >> 4];
     p->stopband_begin = 1.0;
+    
+    int upsample = flags & SOXR_UPSAMPLE ? 1 : 0;
     
     switch(q) {
 
@@ -218,50 +196,35 @@ soxr_quality_spec_t soxr_quality_spec(unsigned long recipe, unsigned long flags)
     if(q == SOXR_64_BITQ)
         p->flags |= SOXR_DOUBLE_PRECISION | SOXR_HI_PREC_CLOCK;
 
-    if(q <= SOXR_56_BITQ || q == SOXR_64_BITQ) {
-        
-        #define LOW_Q_BW0     (1385 / 2048.) /* 0.67625 rounded to be a FP exact. */
-        p->passband_end = q == 1 ? LOW_Q_BW0 : 1 - .05 / lsx_to_3dB(rej);
-        if(q <= 2)
-            p->flags &= ~SOXR_ROLLOFF_NONE, p->flags |= SOXR_ROLLOFF_MEDIUM;
-    }
-    else if(q >= SOXR_LSR0Q && q <= SOXR_LSR2Q) { /* TODO: move to soxr-lsr.c */
-        static float const bw[] = { .931f, .832f, .663f };
-        p->passband_end = bw[q - SOXR_LSR0Q];
-        if(q == SOXR_LSR2Q) {
-            p->flags &= ~SOXR_ROLLOFF_NONE;
-            p->flags |= SOXR_ROLLOFF_LSR2Q | SOXR_PROMOTE_TO_LQ;
+    /* The SoX recipes 0, 1 and 2 (QQ, LQ, MQ) were removed: like any other value that is not
+     * one of the levels below, they are reported as "invalid quality recipe". */
+    if((q >= SOXR_16_BITQ && q <= SOXR_56_BITQ) || q == SOXR_64_BITQ) {
+
+        if (upsample) {
+
+            p->passband_end = 1 - .03 / lsx_to_3dB(rej);
         }
+        else
+        {
+            p->passband_end = 1 - .05 / lsx_to_3dB(rej);
+        }
+        
     }
     else {
         p->e = "invalid quality recipe";
     }
     /* At most one explicit steepness recipe selection. */
-
     {
-      unsigned long steep = recipe & (SOXR_STEEP_99 | 
-                                    SOXR_STEEP_995 | SOXR_STEEP_9955 | 
-                                    SOXR_STEEP_996 | SOXR_STEEP_9965 | 
-                                    SOXR_STEEP_997 | SOXR_STEEP_9975 | 
-                                    SOXR_STEEP_998);
-      if(steep && (steep & (steep - 1)))
-        p->e = "conflicting SOXR_STEEP_* flags";
-      else if(steep == SOXR_STEEP_99)
-        p->passband_end = 1 - .01 / lsx_to_3dB(rej);
-      else if(steep == SOXR_STEEP_995)
-        p->passband_end = 1 - .005 / lsx_to_3dB(rej);
-      else if(steep == SOXR_STEEP_9955)
-        p->passband_end = 1 - .0045 / lsx_to_3dB(rej);
-      else if(steep == SOXR_STEEP_996)
-        p->passband_end = 1 - .004 / lsx_to_3dB(rej);
-      else if(steep == SOXR_STEEP_9965)
-        p->passband_end = 1 - .0035 / lsx_to_3dB(rej);
-      else if(steep == SOXR_STEEP_997)
-        p->passband_end = 1 - .003 / lsx_to_3dB(rej);
-      else if(steep == SOXR_STEEP_9975)
-        p->passband_end = 1 - .0025 / lsx_to_3dB(rej);
-      else if(steep == SOXR_STEEP_998)
-        p->passband_end = 1 - .002 / lsx_to_3dB(rej);
+        unsigned long steep = recipe & (SOXR_STEEP_99 | SOXR_STEEP_997);
+        if (steep && (steep & (steep - 1))) {
+            p->e = "conflicting SOXR_STEEP_* flags";
+        }
+        else if (steep == SOXR_STEEP_99) {
+            p->passband_end = 1 - (upsample ? .005 : .01) / lsx_to_3dB(rej);
+        }
+        else if (steep == SOXR_STEEP_997) {
+            p->passband_end = 1 - (upsample ? .002 : .003) / lsx_to_3dB(rej);
+        }
     }
     if(recipe & SOXR_ALLOW_ALIASING) {
         p->stopband_begin = 1 - (1 - p->passband_end) * lsx_to_3dB(rej);
@@ -403,6 +366,8 @@ soxr_t soxr_create(
     }
 
     p->io_ratio = io_ratio;
+    p->exact_input_rate = input_rate;
+    p->exact_output_rate = output_rate;
 #if SOXR_AUTO_LPC_EXTRAPOLATION
     p->lpc_input_rate=input_rate;
     p->lpc_output_rate=output_rate;
@@ -430,12 +395,16 @@ soxr_t soxr_create(
      * Input/output sample format is independent of the internal engine. */
     if(p->q_spec.precision <= 20 &&
         !(p->q_spec.flags & (SOXR_DOUBLE_PRECISION | SOXR_EXTREME))) {
-      p->deinterleave = typed_deinterleave_f;
-      p->interleave = typed_interleave_f;
+      /* The sample-format converters follow the engine's SIMD selector. */
+      soxr_io_ops_t const * const io = soxr_io_select(USE_SIMD);
+      p->deinterleave = io->deinterleave[0];
+      p->interleave = io->interleave[0];
       control_block = &_soxr_rate32_cb;
     } else {
-      p->deinterleave = typed_deinterleave_d;
-      p->interleave = typed_interleave_d;
+      soxr_io_ops_t const * const io = soxr_io_select(
+          (p->q_spec.flags & SOXR_EXTREME)? EXTREME_USE_SIMD : USE_SIMD);
+      p->deinterleave = io->deinterleave[1];
+      p->interleave = io->interleave[1];
       control_block = (p->q_spec.flags & SOXR_EXTREME)
           ? &_soxr_rate64e_cb : &_soxr_rate64_cb;
     }
@@ -538,7 +507,7 @@ static soxr_error_t initialise(soxr_t p)
     error = resampler_create(
         p->resamplers[i],
         p->shared,
-        p->io_ratio,
+        p->io_ratio, p->exact_input_rate, p->exact_output_rate,
         &p->q_spec,
         &p->runtime_spec,
         p->io_spec.scale);
@@ -571,6 +540,10 @@ soxr_error_t soxr_set_io_ratio(soxr_t p, double io_ratio, size_t slew_len)
   if(!p->num_channels) return "must set # channels before O/I ratio";
   if(!(io_ratio > 0) || !SOXR_RATE_ISFINITE(io_ratio)) return "I/O ratio out-of-range";
   if(!p->channel_ptrs) {
+    if(p->exact_output_rate <= 0 || p->exact_input_rate / p->exact_output_rate != io_ratio) {
+      p->exact_input_rate = io_ratio;
+      p->exact_output_rate = 1.;
+    }
     p->io_ratio = io_ratio;
     return initialise(p);
   }
@@ -604,6 +577,8 @@ soxr_error_t soxr_clear(soxr_t p) /* TODO: this, properly. */
     soxr_delete0(p);
     memset(p, 0, sizeof(*p));
     p->input_fn = tmp.input_fn;
+    p->exact_input_rate = tmp.exact_input_rate;
+    p->exact_output_rate = tmp.exact_output_rate;
 #if SOXR_AUTO_LPC_EXTRAPOLATION
     p->lpc_input_rate=tmp.lpc_input_rate;
     p->lpc_output_rate=tmp.lpc_output_rate;
@@ -777,8 +752,11 @@ static soxr_error_t soxr_process_raw(soxr_t p,
   unsigned u;
   bool flush_requested = false;
 
-  if(!p) return "null pointer";
-  if(p->error) return p->error;
+  if(!p || p->error) {
+    if(idone0) *idone0 = 0;
+    if(odone0) *odone0 = 0;
+    return p ? p->error : "null pointer";
+  }
 
   if(!in)
     flush_requested = true, ilen = ilen0 = 0;
@@ -830,10 +808,19 @@ soxr_error_t soxr_process(soxr_t p,
 {
 #if SOXR_AUTO_LPC_EXTRAPOLATION
   if(p && p->lpc) {
-    if(p->error) return p->error;
+    if(p->error) {
+      if(idone) *idone=0;
+      if(odone) *odone=0;
+      return p->error;
+    }
     {
       soxr_error_t err=soxr_lpc_process(p,in,ilen,idone,out,olen,odone);
-      if(err && !p->error) p->error=err;
+      if(err) {
+        if(!p->error) p->error=err;
+        /* A fatal LPC error invalidates this call's partial frame counts. */
+        if(idone) *idone=0;
+        if(odone) *odone=0;
+      }
       return err;
     }
   }
@@ -854,13 +841,9 @@ soxr_error_t soxr_oneshot(
 {
   soxr_t resampler;
   soxr_error_t error = q_spec? q_spec->e : 0;
-  if(!error) {
-    soxr_quality_spec_t q_spec1;
-    if(!q_spec)
-      q_spec1 = soxr_quality_spec(SOXR_LQ, 0), q_spec = &q_spec1;
+  if(!error) /* A NULL q_spec gives soxr_create's default quality, SOXR_HQ. */
     resampler = soxr_create(irate, orate, num_channels,
         &error, io_spec, q_spec, runtime_spec);
-  }
   if(!error) {
     {
       size_t idone_local = 0;
@@ -877,7 +860,7 @@ soxr_error_t soxr_oneshot(
 soxr_error_t soxr_set_error(soxr_t p, soxr_error_t error)
 {
   if(!p) return "null pointer";
-  if(!p->error && p->error != error) return p->error;
+  if(p->error && p->error != error) return p->error;
   p->error = error;
   return 0;
 }

@@ -80,14 +80,19 @@
   static __inline void rint32f(int32_t * y, float x) {
     *y = _mm_cvtss_si32(_mm_load_ss(&x)); }
   static __inline void rint16d(int16_t * y, double x) {
-    x = x * 65536 + 32738; *y = (int16_t)(_mm_cvtsd_si32(_mm_load_sd(&x)) >> 16); }
+    int32_t n = _mm_cvtsd_si32(_mm_set_sd(x));
+    if(n < -32768 || n > 32767) {
+      _mm_setcsr(_mm_getcsr() | _MM_EXCEPT_INVALID);
+      *y = (int16_t)(x > 0 ? 32767 : -32768);
+    } else *y = (int16_t)n;
+  }
   #define rint32D(y,x) rint32d(&(y),x)
   #define rint32F(y,x) rint32f(&(y),x)
   #define rint16D(y,x) rint16d(&(y),x)
   #define rint16F(y,x) rint16d(&(y),(double)(x))
   #define FE_INVALID 1
-  #define fe_test_invalid() (_statusfp() & _SW_INVALID)
-  #define fe_clear_invalid _clearfp /* Note: clears all. */
+  #define fe_test_invalid() (_mm_getcsr() & _MM_EXCEPT_INVALID)
+  #define fe_clear_invalid() _mm_setcsr(_mm_getcsr() & ~_MM_EXCEPT_INVALID)
 #elif HAVE_LRINT && LONG_MAX == 2147483647L && HAVE_FENV_H
   #include <math.h>
   #include <fenv.h>

@@ -28,6 +28,10 @@
 
 /* LPC analysis and padding defaults. Only the enable switch and memory
  * budget are configured in soxr-config.h. */
+/* Bounds on each channel's single, initialization-time Burg workspace. */
+#define SOXR_LPC_BURG_MAX_WINDOW 16384
+#define SOXR_LPC_BURG_MAX_ORDER 1024
+
 #define SOXR_LPC_ORDER 32
 #define SOXR_LPC_GAMMA 0.999
 #define SOXR_LPC_TARGET_WINDOW_MILLISECONDS 15
@@ -53,11 +57,19 @@ struct soxr_lpc_state {
   size_t allocated_bytes, memory_limit_bytes;
   size_t real_in, total_out;
   double input_rate, output_rate;
+#if defined(SOXR_LPC_BURG) && SOXR_LPC_BURG
+  size_t burg_order;
+  double *burg_work;
+  double *burg_taper;
+  void (*burg_refine)(double *f, double *b, size_t frames, size_t order, double km);
+  void (*burg_shift)(double *bs, double const *k, double const *scratch, size_t order);
+#endif
   int is_double_input;
   int phase; /* 0 primer, 1 prefix, 2 primer feed, 3 stream, 4 suffix, 5 flush, 6 done */
   int eof_requested;
   int suffix_ready;
   unsigned char *prime, *tail, *prefix, *raw, *work_mem;
+  size_t prediction_n; /* Original LPC length, excluding outer alignment zeros. */
 };
 
 static int soxr_lpc_product(size_t a, size_t b, size_t *out)
@@ -141,7 +153,32 @@ static int soxr_lpc_padding(double in_hz, double out_hz,
   *pre = want_in;
   if (!soxr_lpc_size_ceil(floor((double)want_in/ratio+0.5), post))return 0;
   if (!*pre || !*post)return 0;
-  return 1;
+  return 2; /* The bounded search may have rounded a fractional frame. */
+}
+
+/* Extend only the outer prefix, not the LPC prediction or its taper.
+ * For integer sample rates the smallest exact period is in_hz / gcd.
+ * At most one additional period is needed (less than one second).
+ * Keep the original bounded padding if an exact extension cannot fit
+ * the existing LPC memory budget or if the rates are not integral. */
+static void soxr_lpc_align_padding(double in_hz, double out_hz,
+    size_t max_extra, size_t *pre, size_t *post)
+{
+  uint64_t a, b, g, r1, r2, m;
+  size_t aligned;
+  if (in_hz < 1. || out_hz < 1. || in_hz > UINT32_MAX || out_hz > UINT32_MAX ||
+      floor(in_hz) != in_hz || floor(out_hz) != out_hz)
+    return;
+  a = (uint64_t)in_hz; b = (uint64_t)out_hz;
+  g = soxr_lpc_gcd(a, b); r1 = a/g; r2 = b/g;
+  m = *pre/r1 + (*pre%r1 != 0);
+  if (!m || m > SIZE_MAX/r1 || m > SIZE_MAX/r2)
+    return;
+  aligned = (size_t)(m*r1);
+  if (aligned - *pre > max_extra)
+    return;
+  *pre = aligned;
+  *post = (size_t)(m*r2);
 }
 
 static int soxr_lpc_memory_add(size_t frames, size_t stride, size_t *total)
@@ -157,8 +194,76 @@ static void soxr_lpc_free(struct soxr_lpc_state *s)
   if (!s) return;
   free(s->prime); free(s->tail); free(s->prefix);
   free(s->raw); free(s->work_mem);
+#if defined(SOXR_LPC_BURG) && SOXR_LPC_BURG
+  free(s->burg_work);
+  free(s->burg_taper);
+#endif
   free(s);
 }
+
+#if defined(SOXR_LPC_BURG) && SOXR_LPC_BURG
+/* The backwards Burg update is elementwise independent. These kernels
+ * perform precisely the original mul-then-add steps on IEEE binary64 data;
+ * no FMA, no reassociation and no horizontal reduction. Prediction's ordered
+ * recurrence and Burg numerator/denominator accumulation remain scalar. */
+static void soxr_lpc_burg_refine_scalar(double *f, double *b,
+    size_t frames, size_t order, double km)
+{
+  size_t i;
+  for (i = frames; i-- > order;) {
+    double fi = f[i], bi = b[i-1];
+    f[i] = fi + km*bi;
+    b[i] = bi + km*fi;
+  }
+}
+static void soxr_lpc_burg_shift_scalar(double *bs, double const *k,
+    double const *scratch, size_t order)
+{
+  size_t i;
+  for (i = order - 1; i > 0; --i)
+    bs[i] = bs[i-1] + k[i-1]*scratch[i-1];
+}
+void soxr_lpc_burg_refine_sse2(double*,double*,size_t,size_t,double);
+void soxr_lpc_burg_refine_avx(double*,double*,size_t,size_t,double);
+void soxr_lpc_burg_refine_avx2(double*,double*,size_t,size_t,double);
+void soxr_lpc_burg_shift_sse2(double*,double const*,double const*,size_t);
+void soxr_lpc_burg_shift_avx(double*,double const*,double const*,size_t);
+void soxr_lpc_burg_shift_avx2(double*,double const*,double const*,size_t);
+static int soxr_lpc_burg_workspace_count(size_t window, size_t order, size_t *count)
+{
+  size_t a, b;
+  if (!soxr_lpc_product(window, 3, &a) ||
+      !soxr_lpc_product(order, 3, &b) || a > SIZE_MAX - b)
+    return 0;
+  *count = a + b;
+  return 1;
+}
+/* Reuse the baseline library's CPUID + XGETBV detection, once per instance. */
+int soxr_cpu_has_sse2(void);
+int soxr_cpu_has_avx(void);
+int soxr_cpu_has_avx2_fma3(void);
+static void soxr_lpc_burg_select_backend(struct soxr_lpc_state *s, soxr_t p)
+{
+  int requested = (p->q_spec.flags & SOXR_EXTREME) ? EXTREME_USE_SIMD : USE_SIMD;
+  int backend = requested;
+  s->burg_refine = soxr_lpc_burg_refine_scalar;
+  s->burg_shift = soxr_lpc_burg_shift_scalar;
+  if (requested == SIMD_AUTO)
+    backend = soxr_cpu_has_avx2_fma3() ? SIMD_AVX2 :
+              soxr_cpu_has_avx() ? SIMD_AVX :
+              soxr_cpu_has_sse2() ? SIMD_SSE2 : SIMD_DISABLE;
+  if (backend == SIMD_AVX2 && soxr_cpu_has_avx2_fma3()) {
+    s->burg_refine = soxr_lpc_burg_refine_avx2;
+    s->burg_shift = soxr_lpc_burg_shift_avx2;
+  } else if (backend == SIMD_AVX && soxr_cpu_has_avx()) {
+    s->burg_refine = soxr_lpc_burg_refine_avx;
+    s->burg_shift = soxr_lpc_burg_shift_avx;
+  } else if (backend == SIMD_SSE2 && soxr_cpu_has_sse2()) {
+    s->burg_refine = soxr_lpc_burg_refine_sse2;
+    s->burg_shift = soxr_lpc_burg_shift_sse2;
+  }
+}
+#endif
 
 static soxr_error_t soxr_lpc_new(soxr_t p, double inrate, double outrate)
 {
@@ -180,31 +285,67 @@ static soxr_error_t soxr_lpc_new(soxr_t p, double inrate, double outrate)
   s->input_rate = inrate; s->output_rate = outrate;
   {
     size_t target_window, analysis, mem = 0;
+#if defined(SOXR_LPC_BURG) && SOXR_LPC_BURG
+    size_t burg_len = 0;
+#endif
     double fit;
+    int padding_status;
     if (!soxr_lpc_target_window(outrate, &target_window))
       {why = "LPC target-rate analysis window overflow";goto failed;}
     fit = (double)target_window * (inrate/outrate);
     if (!soxr_lpc_size_ceil(fit, &analysis))
       {why = "LPC input-rate analysis window overflow";goto failed;}
     s->prime_n = analysis < 2*SOXR_LPC_ORDER+1 ? 2*SOXR_LPC_ORDER+1 : analysis;
-    if (!soxr_lpc_padding(inrate, outrate, target_window, &s->pre_n, &s->post_n))
+#if defined(SOXR_LPC_BURG) && SOXR_LPC_BURG
+    {
+      double scale = inrate / 44100.;
+      double desired_window = floor(2048. * scale + 0.5);
+      double desired_order = floor(256. * scale + 0.5);
+      size_t burg_window;
+      if (!soxr_lpc_isfinite(desired_window) || !soxr_lpc_isfinite(desired_order))
+        {why = "LPC Burg sample rate overflow"; goto failed;}
+      burg_window = desired_window < 256. ? 256 :
+        desired_window > SOXR_LPC_BURG_MAX_WINDOW ? SOXR_LPC_BURG_MAX_WINDOW : (size_t)desired_window;
+      s->burg_order = desired_order < 32. ? 32 :
+        desired_order > SOXR_LPC_BURG_MAX_ORDER ? SOXR_LPC_BURG_MAX_ORDER : (size_t)desired_order;
+      if (s->prime_n < burg_window) s->prime_n = burg_window;
+      if (s->burg_order > s->prime_n / 2) s->burg_order = s->prime_n / 2;
+    }
+#endif
+    padding_status = soxr_lpc_padding(inrate, outrate, target_window, &s->pre_n, &s->post_n);
+    if (!padding_status)
       {why = "LPC target-rate padding length overflow";goto failed;}
-    s->drop_front = s->post_n;
+    s->prediction_n = s->pre_n;
     /* Exactly one input history: the primer is transferred to the tail
      * when all primer frames have entered the raw resampler. Prefix and
      * suffix also share one buffer: they are never used concurrently.
      * Prediction work needs only the analysis window (32-frame LPC
      * recurrence is kept on the stack), not the 50-ms extrapolation. */
+#if defined(SOXR_LPC_BURG) && SOXR_LPC_BURG
+    if (!soxr_lpc_burg_workspace_count(s->prime_n, s->burg_order, &burg_len))
+      {why = "LPC Burg workspace size overflow"; goto failed;}
+#endif
     if (!soxr_lpc_memory_add(s->prime_n, s->input_bytes, &mem) ||
        !soxr_lpc_memory_add(s->pre_n, s->input_bytes, &mem) ||
        !soxr_lpc_memory_add(SOXR_LPC_DISCARD_FRAMES, s->output_bytes, &mem) ||
-       !soxr_lpc_memory_add(s->prime_n, sizeof (double), &mem))
+       !soxr_lpc_memory_add(s->prime_n, sizeof (double), &mem)
+#if defined(SOXR_LPC_BURG) && SOXR_LPC_BURG
+       || !soxr_lpc_memory_add(burg_len, sizeof (double), &mem)
+       || !soxr_lpc_memory_add(s->pre_n, sizeof (double), &mem)
+#endif
+      )
       {why = "LPC extrapolation memory size overflow";goto failed;}
     if ((size_t)SOXR_LPC_MEMORY_LIMIT_MIB > SIZE_MAX / (1024u * 1024u))
       {why = "LPC memory budget size overflow";goto failed;}
     s->memory_limit_bytes = (size_t)SOXR_LPC_MEMORY_LIMIT_MIB * (size_t)(1024u*1024u);
     if (mem > s->memory_limit_bytes)
       {why = "LPC extrapolation memory budget exceeded";goto failed;}
+    if (padding_status == 2) {
+      soxr_lpc_align_padding(inrate, outrate,
+        (s->memory_limit_bytes - mem)/s->input_bytes, &s->pre_n, &s->post_n);
+      mem += (s->pre_n - s->prediction_n)*s->input_bytes;
+    }
+    s->drop_front = s->post_n;
     s->allocated_bytes = mem;
   }
   if (!soxr_lpc_product(s->prime_n, s->input_bytes, &n))
@@ -219,6 +360,27 @@ static soxr_error_t soxr_lpc_new(soxr_t p, double inrate, double outrate)
   if (!soxr_lpc_product(s->prime_n, sizeof (double), &n))
     {why = "LPC workspace size overflow";goto failed;}
   if (!(s->work_mem = malloc(n))) {why = "malloc failed: LPC prediction workspace";goto failed;}
+#if defined(SOXR_LPC_BURG) && SOXR_LPC_BURG
+  if (!soxr_lpc_burg_workspace_count(s->prime_n, s->burg_order, &n) ||
+      !soxr_lpc_product(n, sizeof (double), &n))
+    {why = "LPC Burg workspace size overflow";goto failed;}
+  if (!(s->burg_work = (double*)malloc(n)))
+    {why = "malloc failed: LPC Burg workspace";goto failed;}
+#endif
+#if defined(SOXR_LPC_BURG) && SOXR_LPC_BURG
+  if (!soxr_lpc_product(s->prediction_n, sizeof(double), &n))
+    {why = "LPC Burg taper size overflow";goto failed;}
+  if (!(s->burg_taper = (double*)malloc(n)))
+    {why = "malloc failed: LPC Burg taper";goto failed;}
+  {
+    size_t i;
+    for (i=0; i<s->prediction_n; ++i) {
+      double phase = ((double)i + 0.5) / (double)s->prediction_n;
+      s->burg_taper[i] = 0.5*(1. + cos(3.14159265358979323846*phase));
+    }
+  }
+  soxr_lpc_burg_select_backend(s,p);
+#endif
   p->lpc = s;
   return 0;
 failed:
@@ -263,7 +425,7 @@ static void soxr_lpc_edge_hold(struct soxr_lpc_state *s,
     }
 }
 
-static void soxr_lpc_predict(struct soxr_lpc_state *s,
+static void soxr_lpc_predict_legacy(struct soxr_lpc_state *s,
     unsigned char const *src, size_t frames, unsigned char *dst,
     size_t added, int backwards)
 {
@@ -285,7 +447,9 @@ static void soxr_lpc_predict(struct soxr_lpc_state *s,
         double coeff[SOXR_LPC_ORDER] = { 0 };
         double peak = 0.0;
         double error, epsilon, damp, ceiling;
-        double history[SOXR_LPC_ORDER];
+        /* Mirrored circular history keeps each logical window contiguous. */
+        double history[2 * SOXR_LPC_ORDER];
+        unsigned history_head = 0;
         unsigned used = order;
         int scale_exponent = 0;
         int fallback = 0;
@@ -328,12 +492,26 @@ static void soxr_lpc_predict(struct soxr_lpc_state *s,
                 work[i] = ldexp(work[i], -scale_exponent) * window;
             }
 
-            for (i = 0; i <= order; ++i) {
-
-                for (j = i; j < frames; ++j) {
-
-                    autoc[i] += work[j] * work[j - i];
+            /* Independent lag sums retain each lag's original sample order. */
+            for (i = 0; i + 3 <= order; i += 4) {
+                double a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+                for (j = i; j < i + 3; ++j) {
+                    a0 += work[j] * work[j - i];
+                    if (j > i) a1 += work[j] * work[j - i - 1];
+                    if (j > i + 1) a2 += work[j] * work[j - i - 2];
                 }
+                for (; j < frames; ++j) {
+                    a0 += work[j] * work[j - i];
+                    a1 += work[j] * work[j - i - 1];
+                    a2 += work[j] * work[j - i - 2];
+                    a3 += work[j] * work[j - i - 3];
+                }
+                autoc[i] = a0; autoc[i + 1] = a1;
+                autoc[i + 2] = a2; autoc[i + 3] = a3;
+            }
+            for (; i <= order; ++i) {
+                for (j = i; j < frames; ++j)
+                    autoc[i] += work[j] * work[j - i];
             }
 
             error = autoc[0] * (1.0 + 1e-10);
@@ -418,15 +596,17 @@ static void soxr_lpc_predict(struct soxr_lpc_state *s,
                 history[j] = backwards
                     ? soxr_lpc_read(src, j * s->nch + ch, s->is_double_input)
                     : soxr_lpc_read(src, (frames - used + j) * s->nch + ch, s->is_double_input);
+                history[j + used] = history[j];
             }
 
             for (i = 0; i < added; ++i) {
 
                 double v = 0.0;
+                double const *h = history + history_head;
 
                 for (j = 0; j < used; ++j) {
 
-                    v -= history[backwards ? used - 1 - j : j] * coeff[used - 1 - j];
+                    v -= h[backwards ? used - 1 - j : j] * coeff[used - 1 - j];
                 }
 
                 if (!soxr_lpc_isfinite(v) || fabs(v) > ceiling) {
@@ -439,17 +619,11 @@ static void soxr_lpc_predict(struct soxr_lpc_state *s,
                     v, s->is_double_input);
 
                 if (backwards) {
-
-                    for (j = used - 1; j > 0; --j) {
-                        history[j] = history[j - 1];
-                    }
-                    history[0] = v;
+                    history_head = history_head ? history_head - 1 : used - 1;
+                    history[history_head] = history[history_head + used] = v;
                 } else {
-
-                    for (j = 1; j < used; ++j) {
-                        history[j - 1] = history[j];
-                    }
-                    history[used - 1] = v;
+                    history[history_head] = history[history_head + used] = v;
+                    if (++history_head == used) history_head = 0;
                 }
             }
         }
@@ -459,6 +633,132 @@ static void soxr_lpc_predict(struct soxr_lpc_state *s,
             soxr_lpc_edge_hold(s, src, frames, dst, added, backwards, ch);
         }
     }
+}
+
+#if defined(SOXR_LPC_BURG) && SOXR_LPC_BURG
+/* Burg/lattice design informed by ARDFTSRC (c) 2026 dBpoweramp, MIT.
+ * See BURG-LPC-MIT-LICENSE.txt for the applicable reference notice.
+ * Burg reflection coefficients and zero-excitation lattice extrapolation.
+ * Retains the original SoXR boundary stream management and exact-length trim.
+ * The algorithm follows the Burg method; no C++/Boost dependencies and no
+ * allocations in soxr_process().  Analysis is unwindowed and scaled by a
+ * binary exponent to avoid overflow/underflow in the energy sums. */
+static void soxr_lpc_predict_burg(struct soxr_lpc_state *s,
+    unsigned char const *src, size_t frames, unsigned char *dst,
+    size_t added, int backwards)
+{
+  size_t ch, i, m, p;
+  double *x = s->burg_work;
+  double *f = x + s->prime_n;
+  double *b = f + s->prime_n;
+  double *k = b + s->prime_n;
+  double *bs = k + s->burg_order;
+  double *scratch = bs + s->burg_order;
+
+  if (!frames || !added) {
+    if (added) memset(dst, 0, added*s->input_bytes);
+    return;
+  }
+  for (ch = 0; ch < s->nch; ++ch) {
+    double peak = 0., limit;
+    int exponent = 0, invalid = 0;
+    p = s->burg_order;
+    if (p > frames / 2) p = frames / 2;
+    for (i = 0; i < frames; ++i) {
+      size_t index = backwards ? (frames - 1 - i) : i;
+      double value = soxr_lpc_read(src, index*s->nch + ch, s->is_double_input);
+      if (!soxr_lpc_isfinite(value)) {invalid = 1; break;}
+      x[i] = value;
+      if (peak < fabs(value)) peak = fabs(value);
+    }
+    if (invalid) {
+      soxr_lpc_edge_hold(s, src, frames, dst, added, backwards, ch);
+      continue;
+    }
+    if (peak == 0.) {
+      for (i=0; i<added; ++i)
+        soxr_lpc_write(dst, i*s->nch+ch, 0., s->is_double_input);
+      continue;
+    }
+    if (!p) {
+      soxr_lpc_edge_hold(s, src, frames, dst, added, backwards, ch);
+      continue;
+    }
+    frexp(peak, &exponent);
+    for (i=0; i<frames; ++i)
+      x[i] = f[i] = b[i] = ldexp(x[i], -exponent);
+    {
+      size_t used = 0;
+      for (m = 1; m <= p; ++m) {
+        double numerator = 0., denominator = 0., km;
+        for (i = m; i < frames; ++i) {
+          numerator += f[i]*b[i-1];
+          denominator += f[i]*f[i] + b[i-1]*b[i-1];
+        }
+        if (!(denominator > 0.) || !soxr_lpc_isfinite(denominator)) break;
+        km = -2.*numerator/denominator;
+        if (!soxr_lpc_isfinite(km) || !(fabs(km) < 1.)) break;
+        k[used++] = km;
+        s->burg_refine(f, b, frames, m, km);
+      }
+      p = used;
+    }
+    if (!p) {
+      soxr_lpc_edge_hold(s, src, frames, dst, added, backwards, ch);
+      continue;
+    }
+    memset(bs, 0, p*sizeof (double));
+    for (i=0; i<frames; ++i) {
+      double fm = x[i], previous = x[i];
+      for (m=1; m<=p; ++m) {
+        double bprev = bs[m-1];
+        double next_f = fm + k[m-1]*bprev;
+        double next_b = bprev + k[m-1]*fm;
+        bs[m-1] = previous;
+        previous = next_b;
+        fm = next_f;
+      }
+    }
+    limit = peak > DBL_MAX/4. ? DBL_MAX : peak*4.;
+    for (i=0; i<added; ++i) {
+      double fm = 0., value;
+      for (m=p; m>0; --m) {
+        fm -= k[m-1]*bs[m-1];
+        scratch[m-1] = fm;
+      }
+      value = ldexp(fm, exponent);
+      if (!soxr_lpc_isfinite(value) || fabs(value) > limit) {
+        invalid = 1;
+        break;
+      }
+      s->burg_shift(bs, k, scratch, p);
+      bs[0] = fm;
+      value *= s->burg_taper[i];
+      soxr_lpc_write(dst, (backwards ? added-1-i : i)*s->nch+ch,
+                     value, s->is_double_input);
+    }
+    if (invalid) {
+      soxr_lpc_edge_hold(s, src, frames, dst, added, backwards, ch);
+    }
+  }
+}
+#endif
+
+static void soxr_lpc_predict(struct soxr_lpc_state *s,
+    unsigned char const *src, size_t frames, unsigned char *dst,
+    size_t added, int backwards)
+{
+  if (backwards && added > s->prediction_n) {
+    size_t extra_bytes = (added - s->prediction_n)*s->input_bytes;
+    memset(dst, 0, extra_bytes);
+    dst += extra_bytes;
+    added = s->prediction_n;
+  }
+#if defined(SOXR_LPC_BURG) && SOXR_LPC_BURG
+  soxr_lpc_predict_burg(s, src, frames, dst, added, backwards);
+#else
+  soxr_lpc_predict_legacy(s, src, frames, dst, added, backwards);
+#endif
 }
 
 static void soxr_lpc_push_tail(struct soxr_lpc_state *s,
@@ -559,7 +859,12 @@ static soxr_error_t soxr_lpc_process(soxr_t p, void const *in, size_t in_frames,
   soxr_error_t err = 0;
   unsigned char zero = 0;
 
-  if (in && (ptrdiff_t)in_frames < 0) { final = 1; in_frames = ~in_frames; }
+  if (!in) {
+    in_frames = 0;
+  } else if ((ptrdiff_t)in_frames < 0) {
+    final = 1;
+    in_frames = ~in_frames;
+  }
   if (!out && out_frames) return "null output buffer pointer";
   if (in_frames && in_frames > SIZE_MAX / s->input_bytes)
     return "LPC input buffer byte size overflow";
@@ -620,10 +925,10 @@ static soxr_error_t soxr_lpc_process(soxr_t p, void const *in, size_t in_frames,
       /* With zero input, drain any real output buffered inside SoXR. */
     } else if (s->phase == 4) {
       if (!s->suffix_ready) {
-        soxr_lpc_predict(s, s->tail, s->tail_used, s->prefix, s->pre_n, 0);
+        soxr_lpc_predict(s, s->tail, s->tail_used, s->prefix, s->prediction_n, 0);
         s->suffix_ready = 1;
       }
-      n = s->pre_n - s->post_pos;
+      n = s->prediction_n - s->post_pos;
       if (!n) { s->phase = 5; continue; }
       source = s->prefix + s->post_pos * s->input_bytes;
     } else if (s->phase == 5) {

@@ -35,6 +35,24 @@ static void dd_sincos(soxr_dd_t x, soxr_dd_t * s, soxr_dd_t * c) {
     if(st.hi == 0. && ct.hi == 0.) break;
   }
 }
+static soxr_dd_complex stage_root(size_t j, size_t len, int inverse)
+{
+  soxr_dd_complex w;
+  int flip = j > len / 4;
+  size_t k = flip ? len / 2 - j : j;
+  if(k == 0) {
+    w.re = soxr_dd_from(flip ? -1. : 1.);
+    w.im = soxr_dd_from(0.);
+  } else if(k == len / 4) {
+    w.re = soxr_dd_from(0.); w.im = soxr_dd_from(1.);
+  } else {
+    soxr_dd_t a = soxr_dd_mul_d(dd_pi(), 2. * (double)k / (double)len);
+    dd_sincos(a, &w.im, &w.re);
+    if(flip) w.re = soxr_dd_neg(w.re);
+  }
+  if(!inverse) w.im = soxr_dd_neg(w.im);
+  return w;
+}
 static soxr_dd_complex cmul(soxr_dd_complex a, soxr_dd_complex b) {
   soxr_dd_complex r;
   r.re = soxr_dd_sub(soxr_dd_mul(a.re, b.re), soxr_dd_mul(a.im, b.im));
@@ -85,6 +103,7 @@ soxr_dd_scalar_plan * soxr_dd_scalar_plan_create(size_t n)
       dd_sincos(b, &bwlen.im, &bwlen.re);
       plan->offsets[i] = offset;
       for(size_t j = 0; j < len / 2; ++j) {
+        if(!(j & 31)) { fw = stage_root(j, len, 0); bw = stage_root(j, len, 1); }
         plan->forward[offset + j] = fw;
         plan->inverse[offset + j] = bw;
         fw = cmul(fw, fwlen);
@@ -116,52 +135,60 @@ void soxr_dd_scalar_plan_destroy(soxr_dd_scalar_plan * plan)
   free(plan);
 }
 
-int soxr_dd_fft_planned(soxr_dd_complex * a, size_t n, int inverse,
-                         soxr_dd_scalar_plan const * plan) {
-  size_t stage_index = 0;
-  if(plan && plan->n != n) return -1;
+void soxr_dd_fft_stage_avx2(soxr_dd_complex *, size_t, size_t,
+    soxr_dd_complex const *);
+void soxr_dd_fft_twiddles_avx2(soxr_dd_complex *, size_t, int, soxr_dd_complex);
+int soxr_cpu_has_avx2_fma3(void);
 
+static int dd_fft_impl(soxr_dd_complex * a, size_t n, int inverse,
+                         soxr_dd_scalar_plan const * plan, int use_avx2) {
+  size_t stage_index = 0;
+  soxr_dd_complex * scratch = NULL;
+  if(plan && plan->n != n) return -1;
   if(!a || n == 0 || (n & (n - 1))) return -1;
+  if(!plan && n > 1) {
+    if(n / 2 > SIZE_MAX / sizeof(*scratch)) return -1;
+    scratch = malloc(n / 2 * sizeof(*scratch));
+    if(!scratch) return -1;
+  }
   for(size_t i = 1, j = 0; i < n; ++i) {
     size_t bit = n >> 1;
     for(; j & bit; bit >>= 1) j ^= bit;
     j ^= bit;
     if(i < j) { soxr_dd_complex t = a[i]; a[i] = a[j]; a[j] = t; }
   }
-  for(size_t len = 2; len <= n; len<<=1) {
-    soxr_dd_complex wlen;
-    soxr_dd_complex const * twiddles = NULL;
+  for(size_t len = 2; len <= n; len <<= 1) {
+    soxr_dd_complex const * twiddles;
     if(plan) twiddles = soxr_dd_scalar_plan_stage(plan, stage_index, inverse);
     else {
-      soxr_dd_t theta = soxr_dd_div(soxr_dd_mul_d(dd_pi(), inverse ? 2. : -2.),
-                                    soxr_dd_from((double) len));
-      dd_sincos(theta, &wlen.im, &wlen.re);
+      soxr_dd_complex w, wlen = stage_root(1, len, inverse);
+      /* Exact quadrant roots; re-anchor every 32 steps. The table is built
+       * once per stage and reused for all blocks. */
+      if(use_avx2 && len >= 256)
+        soxr_dd_fft_twiddles_avx2(scratch, len, inverse, wlen);
+      else for(size_t j = 0; j < len / 2; ++j) {
+        if(!(j & 31)) w = stage_root(j, len, inverse);
+        scratch[j] = w;
+        w = cmul(w, wlen);
+      }
+      twiddles = scratch;
     }
     ++stage_index;
-    for(size_t i = 0; i < n; i += len) {
-      if(twiddles) {
-        for(size_t j = 0; j < len / 2; ++j) {
-          soxr_dd_complex u = a[i + j],
-                          v = cmul(a[i + j + len / 2], twiddles[j]);
-          a[i + j].re = soxr_dd_add(u.re, v.re);
-          a[i + j].im = soxr_dd_add(u.im, v.im);
-          a[i + j + len / 2].re = soxr_dd_sub(u.re, v.re);
-          a[i + j + len / 2].im = soxr_dd_sub(u.im, v.im);
-        }
-      } else {
-        soxr_dd_complex w = {{ 1., 0. }, { 0., 0. } };
-        for(size_t j = 0; j < len / 2; ++j) {
-          soxr_dd_complex u = a[i + j], v = cmul(a[i + j + len / 2], w);
-          a[i + j].re = soxr_dd_add(u.re, v.re);
-          a[i + j].im = soxr_dd_add(u.im, v.im);
-          a[i + j + len / 2].re = soxr_dd_sub(u.re, v.re);
-          a[i + j + len / 2].im = soxr_dd_sub(u.im, v.im);
-          w = cmul(w, wlen);
-        }
+    if(use_avx2 && len >= 8)
+      soxr_dd_fft_stage_avx2(a, n, len, twiddles);
+    else for(size_t i = 0; i < n; i += len) {
+      for(size_t j = 0; j < len / 2; ++j) {
+        soxr_dd_complex u = a[i + j],
+                        v = cmul(a[i + j + len / 2], twiddles[j]);
+        a[i + j].re = soxr_dd_add(u.re, v.re);
+        a[i + j].im = soxr_dd_add(u.im, v.im);
+        a[i + j + len / 2].re = soxr_dd_sub(u.re, v.re);
+        a[i + j + len / 2].im = soxr_dd_sub(u.im, v.im);
       }
     }
     if(len == n) break;
   }
+  free(scratch);
   if(inverse) {
     for(size_t i = 0; i < n; ++i) {
       a[i].re = soxr_dd_div(a[i].re, soxr_dd_from((double) n));
@@ -171,6 +198,18 @@ int soxr_dd_fft_planned(soxr_dd_complex * a, size_t n, int inverse,
   return 0;
 }
 
+int soxr_dd_fft_planned(soxr_dd_complex * a, size_t n, int inverse,
+                         soxr_dd_scalar_plan const * plan)
+{
+  return dd_fft_impl(a, n, inverse, plan, 0);
+}
+int soxr_dd_fft_fast64(soxr_dd_complex * a, size_t n)
+{
+  int use_avx2 = SOXR_STRICT_FP_EVAL &&
+      (USE_SIMD == SIMD_AUTO || USE_SIMD == SIMD_AVX2) &&
+      soxr_cpu_has_avx2_fma3();
+  return dd_fft_impl(a, n, 0, NULL, use_avx2);
+}
 int soxr_dd_fft(soxr_dd_complex * a, size_t n, int inverse)
 {
   return soxr_dd_fft_planned(a, n, inverse, NULL);

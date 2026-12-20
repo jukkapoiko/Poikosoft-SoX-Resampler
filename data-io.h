@@ -51,4 +51,26 @@ size_t /* clips */ _soxr_interleave_f(
     unsigned ch,
     unsigned long * seed);
 
+
+/* Per-instruction-set (de)interleave / sample-format converters.  The tables are
+ * indexed by the internal sample type: [0] = float (Fast32), [1] = double (Fast64
+ * and Extreme).  `generic' is the portable C code above; the others are built in
+ * their own translation units with the matching instruction-set flags
+ * (data-io-sse2.c, data-io-avx.c, data-io-avx2.c). */
+typedef void (*soxr_deinterleave_fn)(void * * dest, soxr_datatype_t data_type,
+    void const * * src0, size_t n, unsigned ch);
+typedef size_t (*soxr_interleave_fn)(soxr_datatype_t data_type, void * * dest,
+    void const * const * src, size_t n, unsigned ch, unsigned long * seed);
+typedef struct soxr_io_ops {
+  soxr_deinterleave_fn deinterleave[2];
+  soxr_interleave_fn interleave[2];
+} soxr_io_ops_t;
+
+extern soxr_io_ops_t const soxr_io_generic, soxr_io_sse2, soxr_io_avx, soxr_io_avx2;
+
+/* `mode' is a USE_SIMD / EXTREME_USE_SIMD value (the two enums share their values).
+ * Never fails: an unsupported forced mode yields the generic code (the engine
+ * reports the error itself). */
+soxr_io_ops_t const * soxr_io_select(int mode);
+
 #endif

@@ -28,6 +28,14 @@
 #include "fft4g.h"
 #include "internal.h"
 
+/* Optional AVX2/FMA3 4-lane DD coefficient generator (bit-identical to the
+ * scalar loops below; runtime-dispatched, never a baseline requirement). */
+#if SOXR_STRICT_FP_EVAL && (defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86))
+#define SOXR_HAVE_DD_DESIGN_AVX2 1
+#include "filter-dd-avx2.h"
+int soxr_cpu_has_avx2_fma3(void);
+#endif
+
 
 static soxr_dd_t dd_pi(void)
 { return soxr_dd_make(3.1415926535897931160, 1.2246467991473532072e-16); }
@@ -48,7 +56,12 @@ static soxr_dd_t dd_sin(soxr_dd_t x)
   return sum;
 }
 static soxr_dd_t dd_sinpi(soxr_dd_t a)
-{ return dd_sin(soxr_dd_mul(dd_pi(), a)); }
+{
+  double n = nearbyint(a.hi);
+  soxr_dd_t r = soxr_dd_sub(a, soxr_dd_from(n));
+  soxr_dd_t s = dd_sin(soxr_dd_mul(dd_pi(), r));
+  return fmod(fabs(n), 2.) == 1. ? soxr_dd_neg(s) : s;
+}
 static soxr_dd_t dd_sinh_over_x(soxr_dd_t d)
 {
   /* Entire function F(d) = sinh(sqrt(d))/sqrt(d) analytically
@@ -103,7 +116,10 @@ static soxr_dd_t * dd_spectral_kaiser(int taps, double fp, double fs, double sca
   }
   return h;
 }
-soxr_dd_t * lsx_design_lpf_dd(double Fp, double Fs, double Fn, double att,
+/* The former design of the Fast engines (Fast64 DFT stage, polyphase stage of Fast32 and Fast64): cutoff
+ * and transition width rounded to double, cutoff taken from the unlimited transition width */
+#if 0
+static soxr_dd_t * design_lpf_dd_legacy(double Fp, double Fs, double Fn, double att,
     int * num_taps, int k, double beta, int accurate_sinc, int spectral_taper)
 {
   int n =*num_taps, phases = k > 0?k : 1, modulo = k < 0?-k : 1, i;
@@ -127,7 +143,12 @@ soxr_dd_t * lsx_design_lpf_dd(double Fp, double Fs, double Fn, double att,
     soxr_dd_t inv = soxr_dd_div(soxr_dd_from(1),
         soxr_dd_add(soxr_dd_from(0.5 * m), soxr_dd_from(rho)));
     h = malloc((size_t)(*num_taps) * sizeof(*h)); if(!h) return NULL;
-    for(i = 0; i <= m / 2; ++i) {
+    i = 0;
+#if defined(SOXR_HAVE_DD_DESIGN_AVX2)
+    if((USE_SIMD == SIMD_AUTO || USE_SIMD == SIMD_AVX2) && soxr_cpu_has_avx2_fma3())
+      i = soxr_dd_design_kaiser_avx2(h, m, beta, gain, inv, soxr_dd_from(fc), fc);
+#endif
+    for(; i <= m / 2; ++i) {
       soxr_dd_t z = soxr_dd_from((double) i - 0.5 * m);
       soxr_dd_t window_arg = soxr_dd_sub(soxr_dd_from(1),
           soxr_dd_mul(soxr_dd_mul(z, inv), soxr_dd_mul(z, inv)));
@@ -139,10 +160,18 @@ soxr_dd_t * lsx_design_lpf_dd(double Fp, double Fs, double Fn, double att,
   }
   return h;
 }
+#endif
 
-/* Extreme-only high-precision cutoff design. */
-soxr_dd_t * lsx_design_lpf_extreme_dd(double Fp, double Fs, double Fn, double att,
-    int * num_taps, int k, double beta, int accurate_sinc, int spectral_taper)
+/* DD design used by the Extreme engine and by the Fast engines.
+   - The cutoff arithmetic is done in DD as well: rounding the transition width and cutoff to
+     double moved the cutoff by up to ~1e-16 relative, which a transition band of 0.3-0.6 % turns
+     into a 1e-14 response error at its edge.
+   - When the transition width is limited to half the stop-band edge (Fp < 0, the arbitrary-ratio
+     stage) the cutoff follows the limited width, exactly like lsx_design_lpf() of the original
+     library.  The former design (design_lpf_dd_legacy) kept the cutoff of the unlimited width and
+     so differed from the original float design and from the Extreme design. */
+static soxr_dd_t * design_lpf_dd_core(double Fp, double Fs, double Fn, double att,
+    int * num_taps, int k, double beta, int accurate_sinc, int spectral_taper, int use_avx2)
 {
   int n =*num_taps, phases = k > 0?k : 1, modulo = k < 0?-k : 1, i;
   /* Input API limits are binary64. Compute all ensuing cutoff arithmetic
@@ -176,17 +205,40 @@ soxr_dd_t * lsx_design_lpf_extreme_dd(double Fp, double Fs, double Fn, double at
     soxr_dd_t inv = soxr_dd_div(soxr_dd_from(1),
         soxr_dd_add(soxr_dd_from(0.5 * m), soxr_dd_from(rho)));
     h = malloc((size_t)(*num_taps) * sizeof(*h)); if(!h) return NULL;
-    for(i = 0; i <= m / 2; ++i) {
+    i = 0;
+#if defined(SOXR_HAVE_DD_DESIGN_AVX2)
+    if(use_avx2 && soxr_cpu_has_avx2_fma3())
+      i = soxr_dd_design_kaiser_avx2(h, m, beta, gain, inv, fcdd, fc);
+#endif
+    for(; i <= m / 2; ++i) {
       soxr_dd_t z = soxr_dd_from((double) i - 0.5 * m);
       soxr_dd_t window_arg = soxr_dd_sub(soxr_dd_from(1),
           soxr_dd_mul(soxr_dd_mul(z, inv), soxr_dd_mul(z, inv)));
-      soxr_dd_t sinc = z.hi == 0?soxr_dd_from(fc) :
+      soxr_dd_t sinc = z.hi == 0?fcdd :
         soxr_dd_div(dd_sinpi(soxr_dd_mul(z, fcdd)), soxr_dd_mul(dd_pi(), z));
       soxr_dd_t window = dd_i0(soxr_dd_mul_d(soxr_dd_sqrt(window_arg), beta));
       h[i] = h[m - i] = soxr_dd_mul(soxr_dd_mul(sinc, window), gain);
     }
   }
   return h;
+}
+
+soxr_dd_t * lsx_design_lpf_dd(double Fp, double Fs, double Fn, double att,
+    int * num_taps, int k, double beta, int accurate_sinc, int spectral_taper)
+{
+  
+   // old:
+   // return design_lpf_dd_legacy(Fp, Fs, Fn, att, num_taps, k, beta, accurate_sinc, spectral_taper);
+   // more accurate
+  return design_lpf_dd_core(Fp, Fs, Fn, att, num_taps, k, beta, accurate_sinc, spectral_taper, USE_SIMD == SIMD_AUTO || USE_SIMD == SIMD_AVX2);
+}
+
+/* Extreme-only entry point (EXTREME_USE_SIMD selects the coefficient generator). */
+soxr_dd_t * lsx_design_lpf_extreme_dd(double Fp, double Fs, double Fn, double att,
+    int * num_taps, int k, double beta, int accurate_sinc, int spectral_taper)
+{
+  return design_lpf_dd_core(Fp, Fs, Fn, att, num_taps, k, beta, accurate_sinc, spectral_taper,
+                            EXTREME_USE_SIMD == EXTREME_SIMD_AUTO || EXTREME_USE_SIMD == EXTREME_SIMD_AVX2);
 }
 
 #if WITH_CR64 || !SOXR_LIB

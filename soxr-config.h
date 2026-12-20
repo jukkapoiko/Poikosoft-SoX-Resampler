@@ -33,8 +33,13 @@
 #define HAVE_LRINT 1
 #define HAVE_BIGENDIAN 0
 
+/* Burg/lattice LPC with taper. Set to 0 or remove this definition to
+ * restore the original LPC predictor. Scratch memory is allocated at
+ * soxr_create(), never in soxr_process(). */
+#define SOXR_LPC_BURG     1
+
 /* Automatic LPC boundary extrapolation.
- * 32-order Welch LPC, gamma 0.999, 15 ms target-rate analysis */
+ * Burg LPC by default; the legacy Welch predictor remains available. */
 #define SOXR_AUTO_LPC_EXTRAPOLATION 1
 #define SOXR_LPC_MEMORY_LIMIT_MIB 512
 
@@ -101,8 +106,6 @@ typedef char soxr_use_simd_mode_must_be_valid[
  * probing.  All three modes use the same DD filter/coefficient precision and
  * linear-phase topology.  AVX/AVX2 never become baseline ISA requirements.
  *
- * The AVX backend accelerates FFT butterflies, retaining scalar DD multiplication
- * and FIR arithmetic for exact results.  Use enum constants for the mode.
  */
 typedef enum soxr_extreme_simd_mode {
   EXTREME_SIMD_DISABLE = 0,
@@ -123,6 +126,32 @@ typedef char soxr_extreme_use_simd_mode_must_be_valid[
    EXTREME_USE_SIMD == EXTREME_SIMD_AVX ||
    EXTREME_USE_SIMD == EXTREME_SIMD_AVX2) ? 1 : -1];
 
+/* Strict IEEE evaluation of scalar float/double arithmetic (SSE2 math: x86-64, or
+ * 32-bit x86 with -mfpmath=sse).  The AVX2 double-double filter-coefficient
+ * generator (filter-dd-avx2.c) replays the scalar design loops lane by lane and is
+ * therefore only used when scalar arithmetic has no x87 excess precision. */
+#include <float.h>
+#ifndef SOXR_STRICT_FP_EVAL
+#if defined(FLT_EVAL_METHOD) && (FLT_EVAL_METHOD != 0)
+#define SOXR_STRICT_FP_EVAL 0
+#else
+#define SOXR_STRICT_FP_EVAL 1
+#endif
+#endif
+
+/* SOXR_FAST64_DFT17_MAX_TAPS
+
+Fast64 with SIMD FFT only (not scalar): filters < this tap count (24000) use
+a 2^16-point DFT instead of 2^17 on all machines. A 2^16 working set (1.5 MiB)
+fits L2 caches better than 2^17 (3 MiB), matching or beating its speed across
+0.25-2 MiB L2 sizes. Affects ~19.3k-24k tap filters. Ignores cache detection for bit-exact
+cross-machine consistency. 0 = off (legacy bit-exact behavior); unused >= 24000
+taps. Rounding error vs. Extreme DD: -306 to -309 dB. */
+
+#ifndef SOXR_FAST64_DFT17_MAX_TAPS
+#define SOXR_FAST64_DFT17_MAX_TAPS 24000
+#endif
+
 #define WITH_CR32 1
 #define WITH_CR64 1
 #define WITH_VR32 0
@@ -130,5 +159,6 @@ typedef char soxr_extreme_use_simd_mode_must_be_valid[
 #define WITH_HI_PREC_CLOCK 1
 #define WITH_FLOAT_STD_PREC_CLOCK 0
 #define WITH_DEV_TRACE 0
+
 
 #endif

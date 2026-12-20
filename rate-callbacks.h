@@ -11,7 +11,7 @@ typedef struct soxr_rate_callbacks {
   void (*close)(void *);
   double (*delay)(void *);
   void (*sizes)(size_t *, size_t *);
-  char const * (*create)(void *, void *, double,
+  char const * (*create)(void *, void *, double, double, double,
       soxr_quality_spec_t *, soxr_runtime_spec_t *, double);
   void (*set_io_ratio)(void *, double, size_t);
   char const * (*id)(void);

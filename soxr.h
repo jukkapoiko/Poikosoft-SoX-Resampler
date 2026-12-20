@@ -178,8 +178,9 @@ SOXR void soxr_delete(soxr_t); /* Free resources. */
 
 /* `Short-cut', single call to resample a (probably short) signal held entirely
  * in memory.  See soxr_create and soxr_process above for parameter details.
- * Note that unlike soxr_create however, the default quality spec. for
- * soxr_oneshot is per soxr_quality_spec(SOXR_LQ, 0). */
+ * The default quality spec. is the same as for soxr_create, i.e. per
+ * soxr_quality_spec(SOXR_HQ, 0) (the original soxr_oneshot default, SOXR_LQ,
+ * has been removed together with SOXR_QQ and SOXR_MQ). */
 
 SOXR soxr_error_t soxr_oneshot(
     double input_rate,
@@ -264,10 +265,12 @@ SOXR soxr_quality_spec_t soxr_quality_spec(
     unsigned long recipe, /* Per the #defines immediately below. */
     unsigned long flags); /* As soxr_quality_spec_t.flags. */
 
-                                  /* The 5 standard qualities found in SoX: */
-#define SOXR_QQ                 0   /* 'Quick' cubic interpolation. */
-#define SOXR_LQ                 1   /* 'Low' 16-bit with larger rolloff. */
-#define SOXR_MQ                 2   /* 'Medium' 16-bit with medium rolloff. */
+                                  /* The standard qualities found in SoX that are
+                                     available here: SoX's 'Quick', 'Low' and
+                                     'Medium' (recipes 0, 1 and 2; they were
+                                     removed, soxr_quality_spec reports an
+                                     error for them) are not.  SOXR_HQ is the
+                                     default quality. */
 #define SOXR_HQ                 SOXR_20_BITQ /* 'High quality'. */
 #define SOXR_VHQ                SOXR_28_BITQ /* 'Very high quality'. */
 #define SOXR_UHQ                SOXR_32_BITQ /* 'Ultra high quality'. */
@@ -284,36 +287,27 @@ SOXR soxr_quality_spec_t soxr_quality_spec(
 #define SOXR_64_BITQ            15
 #define SOXR_BITS               SOXR_56_BITQ /* recommended Fast profile; 64-bit remains explicitly available */
 
-/* Usage: soxr_quality_spec(SOXR_BITS | SOXR_STEEP_998, 0);
+/* Usage: soxr_quality_spec(SOXR_BITS | SOXR_STEEP_997, 0);
    Also select 64-bit audio I/O via soxr_io_spec(SOXR_FLOAT64_I,...).
-   This is a 64-bit filter rejection target, not 64 accurate bits of output. */
-
-                                /* Reserved for internal use (to be removed): */
-#define SOXR_LSR0Q              12     /* 'Best sinc'. */
-#define SOXR_LSR1Q              13    /* 'Medium sinc'. */
-#define SOXR_LSR2Q              14    /* 'Fast sinc'. */
+   The default SOXR_BITS is a 56-bit filter rejection target, not 56 accurate bits of output. */
 
 #define SOXR_LINEAR_PHASE       0x00
 #define SOXR_INTERMEDIATE_PHASE 0x10
 #define SOXR_MINIMUM_PHASE      0x30
 
 #define SOXR_STEEP_99           0x100
-#define SOXR_STEEP_995          0x200
-#define SOXR_STEEP_9955         0x400
-#define SOXR_STEEP_996          0x800
-#define SOXR_STEEP_9965         0x1000
 #define SOXR_STEEP_997          0x2000
-#define SOXR_STEEP_9975         0x4000
-#define SOXR_STEEP_998          0x8000
 
 /* Extreme is a quality-spec FLAGS bit, not a recipe bit. */
 // Example: soxr_quality_spec_t quality_spec = soxr_quality_spec(recipe, SOXR_EXTREME);	
-#define SOXR_EXTREME           0x20000UL
+#define SOXR_EXTREME            0x20000UL   // flag
+#define SOXR_UPSAMPLE           0x40000UL   /* Select wider upsampling passband in quality spec. */
 
 /* 64-bit stopband target and full DD signal processing are selected
  * by this recipe. SOXR_EXTREME is also available as a quality-spec flag. */
 // Shortcut to 64-bit quality + Extreme DD
 #define SOXR_EXTREME_64_BITQ   (SOXR_64_BITQ | 0x100000UL)
+
 
 #define SOXR_ALLOW_ALIASING        0x80
 

@@ -56,6 +56,7 @@ static int flags(void) { return 0; }
 soxr_rdft_callbacks_t const _soxr_rdft64_cb = {
   ooura_setup, ooura_setup, ooura_delete,
   forward, forward, backward, backward, convolve, partial,
-  multiplier, reorder_noop, malloc, calloc, free, flags, ooura_status, NULL
+  multiplier, reorder_noop, malloc, calloc, free, flags, ooura_status, NULL,
+  NULL, NULL /* forward_nc, backward_nc: not supported */
 };
 #endif

@@ -34,6 +34,7 @@
 #else
     #define _ sum=vMac(vMac(vMac(vMac(d,X,c),X,b),X,a),vLdu(in+j*4),sum), ++j;
 #endif
+  #define _4 _ _ _ _
 
   #define a coefs[(COEF_INTERP+1)*(N*phase+j)+(COEF_INTERP-0)]
   #define b coefs[(COEF_INTERP+1)*(N*phase+j)+(COEF_INTERP-1)]
@@ -48,21 +49,24 @@
 #else
   #define N FIR_LENGTH
 
+  /* Portable scalar path: four independent accumulators (see poly-fir0.h). */
 #if COEF_INTERP == 1
-      #define _ sum += (b*x + a)*in[j], ++j;
+      #define TAP(S) S += (b*x + a)*in[j], ++j;
 #elif COEF_INTERP == 2
-      #define _ sum += ((c*x + b)*x + a)*in[j], ++j;
+      #define TAP(S) S += ((c*x + b)*x + a)*in[j], ++j;
 #else
-      #define _ sum += (((d*x + c)*x + b)*x + a)*in[j], ++j;
+      #define TAP(S) S += (((d*x + c)*x + b)*x + a)*in[j], ++j;
 #endif
+      #define _ TAP(s0)
+      #define _4 TAP(s0) TAP(s1) TAP(s2) TAP(s3)
 
   #define a (coef(COEFS, COEF_INTERP, N, phase, 0,j))
   #define b (coef(COEFS, COEF_INTERP, N, phase, 1,j))
   #define c (coef(COEFS, COEF_INTERP, N, phase, 2,j))
   #define d (coef(COEFS, COEF_INTERP, N, phase, 3,j))
 
-    #define BEGINNING sample_t sum = 0
-    #define END output[i] = sum
+    #define BEGINNING sample_t s0 = 0, s1 = 0, s2 = 0, s3 = 0
+    #define END output[i] = (s0 + s1) + (s2 + s3)
   #define CORE(n) core(n)
 #endif
 
@@ -91,8 +95,10 @@
     sample_t const * const __restrict in = input + at.integer; \
     uint32_t frac = at.fraction; \
     int phase = (int)(frac >> (32 - PHASE_BITS)); /* High-order bits */ \
-    /* Low-order bits, scaled to [0,1): */ \
-    SOXR_PHASE_REAL x = (SOXR_PHASE_REAL)((frac << PHASE_BITS) * (1.0 / 4294967296.0)); \
+    /* Low-order bits, scaled to [0,1); the double-precision kernels take 53 of them from the 96-bit clock: */ \
+    SOXR_PHASE_REAL x = (sizeof(sample_t) > sizeof(float))? \
+        (SOXR_PHASE_REAL) soxr_clock_x53(frac, at.fix.ls.all, PHASE_BITS) : \
+        (SOXR_PHASE_REAL)((frac << PHASE_BITS) * (1.0 / 4294967296.0)); \
     int j = 0; \
     BEGINNING; CONVOLVE(n); END; \
   } \
@@ -140,7 +146,6 @@ static void FUNCTION(stage_t * p, fifo_t * output_fifo)
   int i, max_num_out = 1 + (int)(num_in * p->out_in_ratio);
   sample_t * const __restrict output = fifo_reserve(output_fifo, max_num_out);
   if(!output) { soxr_stage_oom(p); return; }
-  if(!output) { soxr_stage_oom(p); return; }
 
   CORE(N);
   assert(max_num_out - i >= 0);
@@ -150,6 +155,8 @@ static void FUNCTION(stage_t * p, fifo_t * output_fifo)
 
 
 #undef _
+#undef _4
+#undef TAP
 #undef a
 #undef b
 #undef c

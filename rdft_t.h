@@ -20,6 +20,10 @@ typedef struct soxr_rdft_callbacks {
   int (*flags)(void);
   int (*oom_status)(void);
   void (*l2_fused)(int, void *, void *, void *, void const *);
+  /* In-place unordered transforms that skip the copy-back: the result is left in `data` or in `work`; the
+     return value is the buffer holding it (NULL callbacks: not supported). */
+  void * (*forward_nc)(int, void *, void *, void *);
+  void * (*backward_nc)(int, void *, void *, void *);
 } soxr_rdft_callbacks_t;
 #define rdft_forward_setup    RDFT_CB->forward_setup
 #define rdft_backward_setup   RDFT_CB->backward_setup
@@ -38,6 +42,8 @@ typedef struct soxr_rdft_callbacks {
 #define rdft_flags            RDFT_CB->flags
 #define rdft_oom_status       RDFT_CB->oom_status
 #define rdft_l2_fused         RDFT_CB->l2_fused
+#define rdft_forward_nc       RDFT_CB->forward_nc
+#define rdft_backward_nc      RDFT_CB->backward_nc
 #define RDFT_IS_SIMD 1
 #define RDFT_NEEDS_SCRATCH 2
 #define RDFT_L2_FUSED 4

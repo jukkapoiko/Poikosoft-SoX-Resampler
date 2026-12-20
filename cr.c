@@ -39,7 +39,12 @@
 #include "soxr-dd-fft.h"
 #include "pffft-backend-util.h"
 
-#define num_coefs4 ((core_flags&CORE_SIMD_POLY)? ((num_coefs+3)&~3) : num_coefs)
+/* FIR length padded for the SIMD polyphase kernels (zero coefficients at the
+ * oldest taps, compensated by `preload'). PFLAGS names the flag variable. */
+#define NUM_COEFS4(nc, fl) (((fl) & CORE_PAD8) ? (((nc) + 7) & ~7) : \
+    ((fl) & (CORE_PAD4 | CORE_SIMD_POLY)) ? (((nc) + 3) & ~3) : (nc))
+#define PFLAGS core_flags
+#define num_coefs4 NUM_COEFS4(num_coefs, PFLAGS)
 
 #define coef_coef(C,T,x) \
   C((T*)result, interp_order, num_coefs4, j, x, num_coefs4 - 1 - i)
@@ -104,7 +109,9 @@ static real * prepare_poly_fir_coefs_dd(const soxr_dd_t * coefs,
   length = num_coefs * num_phases * (interp_order + 1);
   hi = mem->calloc((size_t) length, sizeof(*hi));
   double * lo = NULL;
-  soxr_dd_t fm1 = coefs[0], f1 = soxr_dd_from(0), f2 = soxr_dd_from(0);
+
+  soxr_dd_t fm1 = (multiplier != 1.0)? soxr_dd_mul_d(coefs[0], multiplier) : coefs[0];
+  soxr_dd_t f1 = soxr_dd_from(0), f2 = soxr_dd_from(0);
   if(!hi) return NULL;
 #define SETDD(k, v) do { \
     int pos = (&coef(hi, interp_order, num_coefs, j, k, num_coefs - 1 - i)) - hi; \
@@ -166,6 +173,26 @@ static real * prepare_poly_fir_coefs_dd(const soxr_dd_t * coefs,
       }
     }
   }
+  /* SIMD kernels want the FIR length padded (to 4 or 8 taps).  The DC
+     correction above works on the unpadded layout; re-lay the rows out with
+     the zero taps at the oldest positions (low index). */
+  if(num_coefs4 != num_coefs) {
+    int const n4 = num_coefs4, pad = n4 - num_coefs, per = interp_order + 1;
+    double * hi4;
+    int length4, ph, tap;
+    if(n4 > INT_MAX / num_phases / per) { mem->free(hi); return NULL; }
+    length4 = n4 * num_phases * per;
+    hi4 = mem->calloc((size_t) length4, sizeof(*hi4));
+    if(!hi4) { mem->free(hi); return NULL; }
+    for(ph = 0; ph < num_phases; ++ph)
+      for(tap = 0; tap < num_coefs; ++tap)
+        memcpy(hi4 + ((size_t) n4 * per * ph + (size_t) per * (tap + pad)),
+               hi + ((size_t) num_coefs * per * ph + (size_t) per * tap),
+               (size_t) per * sizeof(*hi));
+    mem->free(hi);
+    hi = hi4;
+    length = length4;
+  }
   /* The original DD designer produces double coefficients.  Scalar
      CORE_FLOAT32 needs a properly packed float array, not a double*
      reinterpreted as float* (which produces Inf/NaN and huge samples). */
@@ -185,6 +212,8 @@ static real * prepare_poly_fir_coefs_dd(const soxr_dd_t * coefs,
 
 #undef STORE
 #undef coef_coef
+#undef PFLAGS
+#define PFLAGS pflags /* in _soxr_init: the flags valid for the selected poly kernel */
 
 #define IS_FLOAT32 WITH_CR32 && \
     (!(WITH_CR64) || sizeof_real == sizeof(float))
@@ -198,7 +227,8 @@ static void dft_stage_fn(stage_t * p, fifo_t * output_fifo)
   rate_shared_t const * s = p->shared;
   dft_filter_t const * f = &s->dft_filter[p->dft_filter_num];
   int const overlap = f->num_taps - 1;
-  int l2_convolved = 0;
+  int l2_convolved = 0, use_nc = 0;
+  void * dft_res = NULL, * dft_alt = NULL;
 
   if(p->at.integer + p->L * num_in >= f->dft_length) {
     soxr_rdft_callbacks_t const * const RDFT_CB = p->rdft_cb;
@@ -211,6 +241,9 @@ static void dft_stage_fn(stage_t * p, fifo_t * output_fifo)
     output = fifo_reserve(output_fifo, f->dft_length);
     if(!output) { soxr_stage_oom(p); return; }
     dft_out = (p->core_flags & CORE_SIMD_DFT)? p->dft_out : output;
+    /* The SIMD transforms may leave their result in the scratch buffer instead of copying it back. */
+    use_nc = (p->core_flags & CORE_SIMD_DFT) && rdft_forward_nc && rdft_backward_nc;
+    dft_res = dft_out; dft_alt = p->dft_scratch;
 
     if(lsx_is_power_of_2(p->L)) { /* F-domain */
       int portion = f->dft_length / p->L;
@@ -272,18 +305,34 @@ static void dft_stage_fn(stage_t * p, fifo_t * output_fifo)
             ((double *) dft_out)[i] = ((double *) input)[j];
         p->at.integer = p->L - 1 - divd.rem;
       }
-      if(p->step.integer > 0)
-        rdft_forward(f->dft_length, f->dft_forward_setup, dft_out, p->dft_scratch);
+      if(p->step.integer > 0) {
+        if(use_nc) {
+          dft_res = rdft_forward_nc(f->dft_length, f->dft_forward_setup, dft_out, p->dft_scratch);
+          dft_alt = dft_res == (void *) dft_out? p->dft_scratch : (void *) dft_out;
+        }
+        else
+          rdft_forward(f->dft_length, f->dft_forward_setup, dft_out, p->dft_scratch);
+      }
       else
         rdft_oforward(f->dft_length, f->dft_forward_setup, dft_out, p->dft_scratch);
     }
 
     if(p->step.integer > 0) {
-      if(!l2_convolved)
-        rdft_convolve(f->dft_length, f->dft_backward_setup, dft_out, f->coefs);
-      rdft_backward(f->dft_length, f->dft_backward_setup, dft_out, p->dft_scratch);
+      if(use_nc) {
+        /* In the l2-fused case the data is in dft_out (= scratch + N) and the free buffer is p->dft_scratch. */
+        if(l2_convolved) dft_res = dft_out, dft_alt = p->dft_scratch;
+        if(!l2_convolved)
+          rdft_convolve(f->dft_length, f->dft_backward_setup, dft_res, f->coefs);
+        dft_res = rdft_backward_nc(f->dft_length, f->dft_backward_setup, dft_res, dft_alt);
+        dft_out = dft_res;
+      }
+      else {
+        if(!l2_convolved)
+          rdft_convolve(f->dft_length, f->dft_backward_setup, dft_out, f->coefs);
+        rdft_backward(f->dft_length, f->dft_backward_setup, dft_out, p->dft_scratch);
+      }
       if((p->core_flags & CORE_SIMD_DFT) && p->step.integer == 1)
-        memcpy(output, dft_out, (size_t) f->dft_length * sizeof_real);
+        memcpy(output, dft_out, (size_t)(f->dft_length - overlap) * sizeof_real); /* the last `overlap` samples are discarded */
       if(p->step.integer != 1) {
         if(IS_FLOAT32)
           for(j = 0, i = p->remM; i < f->dft_length - overlap; ++j,
@@ -330,6 +379,7 @@ static void dft_stage_init(
 {
   dft_filter_t * f = &p->shared->dft_filter[instance];
   int num_taps = 0, dft_length = f->dft_length, i, offset;
+  bool dd_spectrum_ready = false;
   /* Partial-spectrum shortcut depends on the FFT backend packing.
      PFFFT's ordered/unordered transforms support this only via the paired
      full-spectrum preparation and partial-convolution handlers. */
@@ -357,7 +407,7 @@ static void dft_stage_init(
       offset = dft_length - n + 1;
       for(i = 0; i < n; ++i) sp[(i + offset) & (dft_length - 1)].re = soxr_dd_mul(hdd[i], gain);
       free(hdd);
-      soxr_dd_fft(sp, (size_t) dft_length, 0);
+      if(soxr_dd_fft(sp, (size_t)dft_length, 0)) { free(sp); return; }
       f->dd_spectrum = (soxr_dd_t *) sp;
       f->num_taps = n; f->dft_length = dft_length; f->post_peak = n / 2;
     }
@@ -387,6 +437,17 @@ static void dft_stage_init(
     else f->post_peak = num_taps / 2;
 
     dft_length = set_dft_length(num_taps, (int) min_dft_size, (int) large_dft_size);
+       
+    /* Fast64 with SIMD FFT (PFFFT): a 2^17-point double DFT uses three 1 MiB arrays (3 MiB),
+       exceeding most L2 caches. For filters < SOXR_FAST64_DFT17_MAX_TAPS (24000; library
+       defaults to 2^17 from ~19.3k taps), a 2^16-point DFT (1.5 MiB) matches or beats its
+       speed across 0.25-2 MiB L2 caches (larger caches gain only a few percent with 2^17).
+       Ignores cache detection for machine-independent output. Skipped if log2_large_dft_size
+       >17 or using scalar FFT (Ooura, where shorter blocks are 5-8% slower). See soxr-config.h. */
+    
+    if(sizeof_real == sizeof(double) && (core_flags & CORE_SIMD_DFT) && dft_length == (1 << 17) &&
+        large_dft_size <= 17 && num_taps < SOXR_FAST64_DFT17_MAX_TAPS)
+      dft_length = 1 << 16;
     f->coefs = rdft_calloc((size_t) dft_length, sizeof_real);
     if(!f->coefs) { free(h); free(hdd); p->fn = NULL; return; }
     offset = dft_length - num_taps + 1;
@@ -396,10 +457,28 @@ static void dft_stage_init(
       for(i = 0; i < num_taps; ++i) sum = soxr_dd_add(sum, hdd[i]);
       fac = soxr_dd_div(soxr_dd_from(rdft_multiplier() * L * *multiplier),
             soxr_dd_mul_d(sum, dft_length));
-      for(i = 0; i < num_taps; ++i) {
-        int idx = (i + offset) & (dft_length - 1);
-        soxr_dd_t v = soxr_dd_mul(hdd[i], fac);
-        ((double *) f->coefs)[idx] = v.hi;
+      {
+        /* Transform the unrounded DD taps, then round the spectrum once.
+         * Ooura uses a positive-exponent forward transform; PFFFT uses
+         * the negative-exponent convention of soxr_dd_fft. Both ordered
+         * real layouts store DC and Nyquist in elements 0 and 1. */
+        soxr_dd_complex * sp = calloc((size_t) dft_length, sizeof(*sp));
+        double * spectrum = (double *) f->coefs;
+        if(!sp) { free(h); free(hdd); p->fn = NULL; return; }
+        for(i = 0; i < num_taps; ++i)
+          sp[(i + offset) & (dft_length - 1)].re = soxr_dd_mul(hdd[i], fac);
+        if(soxr_dd_fft_fast64(sp, (size_t) dft_length)) {
+          free(sp); free(h); free(hdd); p->fn = NULL; return;
+        }
+        spectrum[0] = sp[0].re.hi;
+        spectrum[1] = sp[dft_length / 2].re.hi;
+        for(i = 1; i < dft_length / 2; ++i) {
+          spectrum[2 * i] = sp[i].re.hi;
+          spectrum[2 * i + 1] = (rdft_flags() & RDFT_IS_SIMD)?
+              sp[i].im.hi : -sp[i].im.hi;
+        }
+        free(sp);
+        dd_spectrum_ready = true;
       }
     } else
     if(IS_FLOAT32) for(i = 0; i < num_taps; ++i)
@@ -434,7 +513,10 @@ static void dft_stage_init(
       rdft_delete_setup(coef_setup);
       p->fn = NULL; return;
     }
-    if(Mp == 1)
+    if(dd_spectrum_ready) {
+      if(Mp == 1 && (rdft_flags() & RDFT_IS_SIMD))
+        rdft_reorder_back(dft_length, coef_setup, f->coefs, p->dft_scratch);
+    } else if(Mp == 1)
     {
       rdft_forward(dft_length, coef_setup, f->coefs, p->dft_scratch);
     }
@@ -483,6 +565,7 @@ STATIC char const * _soxr_init(
   rate_t * const p, /* Per audio channel. */
   rate_shared_t * const shared, /* By channels undergoing same rate change. */
   double const io_ratio, /* Input rate divided by output rate. */
+  double const input_rate, double const output_rate,
   soxr_quality_spec_t const * const q_spec,
   soxr_runtime_spec_t const * const r_spec,
   double multiplier, /* Linear gain to apply during conversion. */
@@ -528,12 +611,15 @@ STATIC char const * _soxr_init(
 
   if(io_ratio < 1 && Fs0 - 1 > 1 - Fp0 / tolerance)
     return "imaging greater than rolloff";
-  if(.002 / tolerance > tbw0 || tbw0 > .5 * tolerance)
-    return "transition bandwidth not in [0.2,50] % of nyquist";
+//  if(.002 / tolerance > tbw0 || tbw0 > .5 * tolerance)
+     //return "transition bandwidth not in [0.2,50] % of nyquist";
+  if(.0004 / tolerance > tbw0 || tbw0 > .5 * tolerance)
+    return "transition bandwidth not in [0.04,50] % of nyquist";
   if(.5 / tolerance > Fp0 || Fs0 > 1.5 * tolerance)
     return "transition band not within [50,150] % of nyquist";
 
-  if(bits != 0 && (15 > bits || bits > ((core_flags & CORE_DD) ? 80 : 64)))
+  /* Precision 0 (SoX's `Quick' cubic interpolation, QQ) was removed. */
+  if(15 > bits || bits > ((core_flags & CORE_DD) ? 80 : 64))
     return (core_flags & CORE_DD) ?
        "Extreme filter design precision not in [15,80] bits":
        "Fast filter design precision not in [15,64] bits";
@@ -545,7 +631,7 @@ STATIC char const * _soxr_init(
 
   p->core = core;
   p->io_ratio = io_ratio;
-  if(bits != 0) while(!n++) { /* Determine stages: */
+  while(!n++) { /* Determine stages: */
     int try, L, M, x, maxL = interpolator > 0? 1 : mode? 2048 :
       (int) ceil(r_spec->coef_size_kbytes * 1000. / (U100_l * (int) sizeof_real));
     double d, epsilon = 0, frac;
@@ -576,7 +662,7 @@ STATIC char const * _soxr_init(
 
   p->num_stages = shr + have_pre_stage + have_arb_stage + have_post_stage;
   if(!p->num_stages && multiplier != 1) {
-    bits = arbL = 0; /* Use cubic_stage in this case. */
+    bits = arbL = 0; /* Use cubic_stage in this case (gain only, ratio 1: its step is exactly 1). */
     ++p->num_stages;
   }
   p->stages = calloc((size_t) p->num_stages + 1, sizeof(*p->stages));
@@ -601,11 +687,22 @@ STATIC char const * _soxr_init(
 
   half_fir_info = find_half_fir(core->half_firs, core->half_firs_len, att);
   for(i = 0, s = p->stages; i < shr; ++i, ++s) {
-    s->fn = half_fir_info->fn;
-    s->coefs = half_fir_info->coefs;
-    s->n = half_fir_info->num_coefs;
-    s->pre_post = 4 * s->n;
-    s->preload = s->pre = s->pre_post >> 1;
+    if((core_flags & CORE_DBL) && att > half_fir_info->att) {
+      /* Shared high-rejection 2:1 low-pass, preserving the legacy half-band
+       * pass/stop edges. Unity gain at each preliminary stage. */
+      double unity = 1.;
+      double half_att = att + ((core_flags & CORE_DD) ? 96. : 12.);
+      dft_stage_init(2, .5, 1.5, 2., half_att, 50., s, 1, 2,
+          &unity, r_spec->log2_min_dft_size, r_spec->log2_large_dft_size,
+          core_flags, core->rdft_cb);
+      if(!s->fn) return "out of memory";
+    } else {
+      s->fn = half_fir_info->fn;
+      s->coefs = half_fir_info->coefs;
+      s->n = half_fir_info->num_coefs;
+      s->pre_post = 4 * s->n;
+      s->preload = s->pre = s->pre_post >> 1;
+    }
   }
 
   if(have_pre_stage) {
@@ -628,7 +725,7 @@ STATIC char const * _soxr_init(
     Fp1 /= Fn1, Fs1 /= Fn1;
   }
 
-  if(bits == 0 && have_arb_stage) { /* `Quick' cubic arb stage: */
+  if(bits == 0 && have_arb_stage) { /* Gain-only conversion (set above): cubic stage with step 1: */
     s->fn = core->cubic_stage_fn;
     s->mult = multiplier, multiplier = 1;
     s->step.whole = (int64_t)(arbM * MULT32 + .5);
@@ -639,6 +736,9 @@ STATIC char const * _soxr_init(
   else if(have_arb_stage) { /* Higher quality arb stage: */
     static const float rolloffs[] = { -.01f, -.3f, 0, -.103f };
     poly_fir_t const * f = &core->poly_firs[6 * (upsample +!!preM) + mode -!upsample];
+    /* Fixed-length (unrolled) kernels must not see a padded FIR length. */
+    core_flags_t const pflags = (f->interp[0].scalar == 0 || (core_flags & CORE_DD)) ?
+        core_flags : (core_flags & ~(CORE_PAD4 | CORE_PAD8));
     int order, num_coefs = (int) f->interp[0].scalar, phase_bits, phases;
     size_t coefs_size;
     double at, Fp = Fp1, Fs, Fn, mult = upsample? 1 : arbM / arbL;
@@ -664,6 +764,12 @@ STATIC char const * _soxr_init(
       if(i)
         arbM /= arbL, arbL = 1, rational = false;
       phase_bits = (int) ceil(f1->scalar - log(mult) / log(2.));
+      /* Fourfold denser phase grid for high precision
+       * arbitrary ratios. Exact-rational topology is unchanged. */
+      if(!rational && (core_flags & CORE_DBL) && bits >= 40 && phase_bits <= 14)
+        phase_bits += 2;
+      if(!rational && (phase_bits < 1 || phase_bits >= 31))
+        return "polyphase table size out of range";
       phases = !rational?(1 << phase_bits) : arbL;
       if(f->interp[0].scalar == 0) {
         int phases0 = max(phases, 19), n0 = 0;
@@ -674,8 +780,15 @@ STATIC char const * _soxr_init(
         phases <<= 1, arbL <<= 1, arbM *= 2;
       at = arbL * (s->phase0 = .5 * (num_coefs & 1));
       order = i + (i && mode > 4);
-      coefs_size = (size_t)(num_coefs4 * phases * (order + 1)) *
-          sizeof_real;
+
+      {
+        size_t taps = (size_t)((core_flags & CORE_DD)? num_coefs : num_coefs4);
+        size_t bytes = ((core_flags & CORE_DD) && !i)? sizeof(double) : sizeof_real;
+        if(phases <= 0 || !taps || taps > (size_t)INT_MAX / (size_t)phases ||
+            taps > SIZE_MAX / (size_t)phases / (size_t)(order + 1) / bytes)
+          return "polyphase table size out of range";
+        coefs_size = taps * (size_t)phases * (size_t)(order + 1) * bytes;
+      }
     } while(interpolator < 0 && i < 2 && f->interp[i + 1].fn &&
         coefs_size / 1000 > r_spec->coef_size_kbytes);
 
@@ -686,7 +799,7 @@ STATIC char const * _soxr_init(
         int num_taps = num_coefs * phases - 1;
         input_dd = lsx_design_lpf_extreme_dd(Fp, Fs, Fn, attArb, &num_taps, phases, f->beta, 0, 0);
         if(!input_dd) return "Extreme DD filter design failed";
-        s->shared->poly_dd = soxr_prepare_poly_full_dd(input_dd, num_coefs, phases, order, multiplier, bits >= 64);
+        s->shared->poly_dd = soxr_prepare_poly_full_dd(input_dd, num_coefs, phases, order, multiplier, bits >= 64, num_coefs4);
         free(input_dd);
         if(!s->shared->poly_dd) return "Extreme DD coefficient allocation failed";
       } else {
@@ -697,7 +810,7 @@ STATIC char const * _soxr_init(
         s->shared->poly_fir_coefs = prepare_poly_fir_coefs_dd(ddcoefs,
             num_coefs, phases, order, multiplier, &core->mem, bits >= 64,
             & (real *) { 0 }
-            , core_flags);
+            , pflags);
       free(ddcoefs);
       if(!s->shared->poly_fir_coefs) return "out of memory";
     }
@@ -722,12 +835,27 @@ STATIC char const * _soxr_init(
       s->at.whole = (int64_t)(at * MULT32 + .5);
 #if WITH_HI_PREC_CLOCK
       if(s->use_hi_prec_clock) {
-        double M = arbM * MULT32;
-        s->at.fix.ls.parts.ms = 0x80000000ul;
-        s->step.whole = (int64_t) M;
-        M -= (double) s->step.whole;
-        M *= MULT32 * MULT32;
-        s->step.fix.ls.all = (uint64_t) M;
+        /* Derive the arbitrary-stage step from the original rates and
+         * integer stage factors, rather than a rounded binary64 ratio. */
+        soxr_dd_t m = soxr_dd_div(soxr_dd_from(input_rate), soxr_dd_from(output_rate));
+        uint32_t limb[3];
+        int j;
+        m = soxr_dd_div(soxr_dd_mul_d(m, (double)preL * postL * arbL),
+            soxr_dd_from(ldexp((double)max(preM, 1) * postM, shr)));
+        s->at.fix.ls.parts.ms = ((core_flags & CORE_DBL))? 0 : 0x80000000ul;
+        s->step.whole = (int64_t)floor(m.hi);
+        m = soxr_dd_sub(m, soxr_dd_from((double)s->step.whole));
+        if(m.hi < 0) { --s->step.whole; m = soxr_dd_add(m, soxr_dd_from(1.)); }
+        for(j = 0; j < 3; ++j) {
+          double v;
+          m = soxr_dd_mul_d(m, MULT32);
+          v = floor(m.hi);
+          m = soxr_dd_sub(m, soxr_dd_from(v));
+          if(m.hi < 0) { --v; m = soxr_dd_add(m, soxr_dd_from(1.)); }
+          limb[j] = (uint32_t)v;
+        }
+        s->step.whole = s->step.whole * (int64_t)MULT32 + limb[0];
+        s->step.fix.ls.all = ((uint64_t)limb[1] << 32) | limb[2];
       } else
 #endif
         s->step.whole = (int64_t)(arbM * MULT32 + .5);
@@ -833,10 +961,8 @@ STATIC void _soxr_close(rate_t * p)
     for(i = 0; i <= p->num_stages; ++i) {
       stage_t * s = &p->stages[i];
       /* AVX2-only functions must never be entered on a fallback CPU. */
-      free(s->extreme_dft_workspace);
+      soxr_pffft_aligned_free(s->extreme_dft_workspace);
       /* EXTREME plans are immutable and owned by the per-instance shared state. */
-      if(s->extreme_poly0_packed_coefs)
-        soxr_dd_poly0_pack_destroy(s->extreme_poly0_packed_coefs);
       if(RDFT_CB) {
         rdft_free(s->dft_scratch);
         rdft_free(s->dft_out);
@@ -844,10 +970,9 @@ STATIC void _soxr_close(rate_t * p)
       fifo_delete(&s->fifo);
     }
     if(shared) {
-      for(i = 0; i < 2; ++i) {
+      for(i = 0; i < 3; ++i) {
         dft_filter_t * f = &shared->dft_filter[i];
-        soxr_dd_avx2_plan_destroy(shared->extreme_fft_plans[i]);
-        soxr_dd_scalar_plan_destroy(shared->extreme_scalar_plans[i]);
+        soxr_ddx_plan_destroy(shared->extreme_plans[i]);
         free(f->dd_spectrum);
         if(RDFT_CB) rdft_free(f->coefs);
         else free(f->coefs);
@@ -858,6 +983,7 @@ STATIC void _soxr_close(rate_t * p)
       }
       p->core->mem.free(shared->poly_fir_coefs);
       soxr_pffft_aligned_free(shared->poly_fir_simd_coefs);
+      soxr_pffft_aligned_free(shared->extreme_pack);
       free(shared->poly_dd);
       memset(shared, 0, sizeof(*shared));
     }

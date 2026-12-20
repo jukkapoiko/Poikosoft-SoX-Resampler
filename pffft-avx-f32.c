@@ -46,16 +46,26 @@ static void obackward(int n, void * ctx, void * h, void * tmp) {
   (void) n;
   pffft_transform_ordered(ctx, h, h, tmp, PFFFT_BACKWARD);
 }
+static void * forward_nc(int n, void * ctx, void * h, void * tmp) {
+  (void) n;
+  return pffft_transform_nc(ctx, h, tmp, PFFFT_FORWARD);
+}
+static void * backward_nc(int n, void * ctx, void * h, void * tmp) {
+  (void) n;
+  return pffft_transform_nc(ctx, h, tmp, PFFFT_BACKWARD);
+}
 static void convolve(int n, void * ctx, void * h, const void * coef) {
   (void) n;
   pffft_zconvolve(ctx, h, coef, h);
 }
+#include "pffft-l2.h"
+
 static int multiplier(void) {
   return 1;
 }
 static int fft_no_oom(void) { return 0; }
 static int flags(void) {
-  return RDFT_NEEDS_SCRATCH | RDFT_IS_SIMD;
+  return RDFT_NEEDS_SCRATCH | RDFT_IS_SIMD | RDFT_L2_FUSED;
 }
 /* Match the generic FFT callback ABI exactly (void * argument). */
 static void destroy_setup(void * p) { pffft_destroy_setup((PFFFT_Setup *)p); }
@@ -72,7 +82,8 @@ soxr_rdft_callbacks_t const _soxr_pffft_avx_f32_cb = {
   convolve, typed_partial, multiplier, typed_reorder,
   soxr_pffft_aligned_malloc, soxr_pffft_aligned_calloc,
   soxr_pffft_aligned_free, flags, fft_no_oom,
-  NULL
+  reorder_l2_fused,
+  forward_nc, backward_nc
 };
 
 
